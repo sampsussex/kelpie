@@ -100,97 +100,6 @@ def get_all_comoving_distance(z_array, omega_matter):
 
 
 @njit
-def luminosity_distance(z, omega_matter):
-    """
-    Get the luminosity distance at redshift z. Flat LCDM Cosmology specified in global variables.
-
-    Parameters:
-        z (float): redshift
-        omega_matter (float): Matter density parameter at z=0
-
-    Returns:
-        float: Luminosity distance in Mpc h^-1
-    """
-    return (1 + z) * comoving_distance(z, omega_matter)  # in Mpc h^-1
-
-
-@njit
-def distance_modulus(z, omega_matter, h):
-    """
-    Compute the distance modulus at redshift z for a flat LCDM cosmology.
-
-    Assumes luminosity_distance(z) returns distances in Mpc h^-1
-    and uses global variable h (dimensionless Hubble parameter).
-
-    Parameters:
-        z (float): redshift
-        omega_matter (float): Matter density parameter at z=0
-        h (float): Dimensionless Hubble parameter (H0 / 100 km/s/Mpc)
-
-    Returns:
-        float: Distance modulus (mag)
-    """
-    Dl_Mpc = luminosity_distance(z, omega_matter) / h  # convert from Mpc h^-1 to Mpc
-    mu = 5.0 * np.log10(Dl_Mpc) + 25.0
-    return mu
-
-
-@njit
-def comoving_volume(z, omega_matter):
-    """
-    Get the comoving volume out to redshift z. Flat LCDM Cosmology specified in global variables.
-
-
-    Parameters:
-        z (float): redshift
-        omega_matter (float): Matter density parameter at z=0
-
-    Returns:
-        float: Comoving volume in Mpc^3 h^-3
-    """
-    d_c = comoving_distance(z, omega_matter)  # in Mpc
-    return (4.0 / 3.0) * np.pi * d_c**3  # in Mpc^3 h^-3
-
-
-@njit
-def get_all_comoving_volumes(zs, omega_matter):
-    """
-    Get all the comoving volumes out to redshifts in an array. Flat LCDM Cosmology specified in global variables.
-
-
-    Parameters:
-        zs (array(float)): redshifts
-        omega_matter (float): Matter density parameter at z=0
-
-    Returns:
-        array(float): Comoving volumes in Mpc^3 h^-3
-    """
-    vols = np.zeros(len(zs))
-    for i in range(len(zs)):
-        vols[i] = comoving_volume(zs[i], omega_matter)
-    return vols
-
-
-@njit
-def absolute_magnitude_limit(z, m_lim, omega_matter, h):
-    """
-    Convert apparent mag limit to absolute magnitude limit at redshift z.
-
-
-    Parameters:
-        z (float): redshift
-        m_lim (float): Apparent magnitude limit of a given survey.
-        omega_matter (float): Matter density parameter at z=0
-        h (float): Dimensionless Hubble parameter (H0 / 100 km/s/Mpc)
-
-    Returns:
-        float: Absolute magnitude limit at a given z
-    """
-    d_l = luminosity_distance(z, omega_matter) / h  # in Mpc
-    return m_lim - 5 * np.log10(d_l) - 25.0
-
-
-@njit
 def angular_sep(ra1, dec1, ra2, dec2):
     """
     Get the angular seperation between 2 RA/Dec coordinate pairs.
@@ -244,6 +153,28 @@ def find_projected_separation(ra1, dec1, ra2, dec2, z1, omega_matter):
 
 
 @njit
+def comoving_angles2projected_sep(ra1, dec1, ra2, dec2, comoving_distance):
+    """
+    Get the projected seperation between 2 RA/Dec coordinate pairs at a given z.
+
+
+    Parameters:
+        ra1 : float
+            Right ascension in degrees of 1st object
+        dec1 : float
+            Declination in degrees of 1st object
+        ra2 : float
+            Right ascension in degrees of 2nd object
+        dec2 : float
+            Declination in degrees of 2nd object
+        comoving_distance : float
+            Comoving distance to the 1st object
+    """
+
+    return np.radians(angular_sep(ra1, dec1, ra2, dec2)) * comoving_distance
+
+
+@njit
 def find_delta_z(z_group, z_gal):
     """
     Find the delta between 2 redshifts
@@ -256,75 +187,6 @@ def find_delta_z(z_group, z_gal):
         float: Redshift delta.
     """
     return z_gal - z_group
-
-
-@njit
-def luminosity_to_mag(L, M_sun):
-    """
-    Convert luminosity to magnitude using the absolute magnitude of the Sun.
-
-    Parameters:
-        L (float): luminosity to convert to Magnitude. Expected in units of 10**14 * h-1 * L_sun
-        M_sun (float): Absolute magnitude of the Sun in the z-band.
-
-    Returns:
-        float: magnitude in units of solar luminosities.
-    """
-
-    return (
-        -2.5 * np.log10(L * 10**14) + M_sun
-    )  # Used to be no 2.5 and divided by 0.4 instead
-
-
-@njit
-def get_all_luminosity_to_magnitude(L_array, M_sun):
-    """
-    Convert an array of luminosity to magnitude using the absolute magnitude of the Sun.
-
-    Parameters:
-        L_array (array(float)): luminosity to convert to Magnitude. Expected in units of 10**14 * h-1 * L_sun
-        M_sun (float): Absolute magnitude of the Sun in the z-band.
-
-    Returns:
-        array(float): Magnitudes
-    """
-    mags = np.zeros(len(L_array))
-    for i in range(len(L_array)):
-        mags[i] = luminosity_to_mag(L_array[i], M_sun)
-    return mags
-
-
-@njit
-def magnitude_to_luminosity(M, M_sun):
-    """
-    Convert magnitude to luminosity using the absolute magnitude of the Sun.
-
-    Parameters:
-        M (float): Absolute Magnitude to convert to luminosity.
-        M_sun (float): Absolute magnitude of the Sun in the z-band.
-
-    Returns:
-        float: Luminosity in units of solar luminosities.
-    """
-    return 10 ** (0.4 * (M_sun - M))
-
-
-@njit
-def get_all_magnitude_to_luminosity(M_array, M_sun):
-    """
-    Convert an array of magnitude to luminosity using the absolute magnitude of the Sun.
-
-    Parameters:
-        M (array(float)): Absolute magnitude to convert to luminosity.
-        M_sun (float): Absolute magnitude of the Sun in the z-band.
-
-    Returns:
-        array(float): Luminosity in units of 10**14 * h-1 * L_sun
-    """
-    luminosities = np.zeros(len(M_array))
-    for i in range(len(M_array)):
-        luminosities[i] = magnitude_to_luminosity(M_array[i], M_sun) / (1e14)
-    return luminosities
 
 
 @njit
@@ -454,3 +316,28 @@ def get_all_cartesian_to_spherical(xs, ys, zs):
         dec_array[i] = np.degrees(np.arcsin(zs[i] / r_array[i]))
 
     return ra_array, dec_array, r_array
+
+
+@njit
+def find_rho_crit(z, omega_matter):
+    """Calculate the critical density at redshift z. Units are in M_sun h^-2 / Mpc^3.
+    Parameters:
+    ----------
+    z : float
+        Redshift
+    omega_matter : float
+        Matter density parameter at z=0
+    Returns:
+    -------
+    float
+        Critical density at redshift z in M_sun h^-2 / Mpc^3 
+    """
+    G = 4.300917270036279e-09  # G constant in (km/s)^2 Mpc/M_sun
+    return 3.0 * Hubble(z, omega_matter) ** 2 / (8.0 * np.pi * G)
+
+
+@njit
+def find_Om(z, omega_matter):
+    """Calculate the matter density parameter at redshift z."""
+    omega_lambda = 1.0 - omega_matter
+    return omega_matter * (1 + z) ** 3 / (omega_matter * (1 + z) ** 3 + omega_lambda)

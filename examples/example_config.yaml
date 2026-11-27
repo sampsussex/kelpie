@@ -1,0 +1,42 @@
+run_options:
+  run_group_finder: True
+  run_mock_comparison: False
+  optimse_on_mock: False
+  make_debug_plots: False
+
+cosmology:
+  h: 0.6751
+  omega_matter: 0.3121
+
+column_names:
+  galaxy_id: "uberID"
+  ra: "RAcen"
+  dec: "Deccen"
+  redshift: "Z"
+  stellar_mass: "stellar_mass" # Logged?
+  completeness: "completeness" # local galaxy incompleteness
+  group_id: #"id_fof"
+
+file_locations:
+  galaxy_catalog_path: '/Users/sp624AA/Downloads/gama3/groupfinding_gama4_processed.parquet'
+  galaxy_group_path: "kelpie_membership_GAMA.parquet"
+  group_properties_path: "kelpie_groups_GAMA.parquet"
+  debug_plots_dir: "plots/"
+
+finder_options:
+  max_iterations: 10
+  centre_definition: "iter_centre" # bcg, iter_centre
+
+threshold_model_params:
+  alpha_threshold: 6.0
+  beta_threshold: 2.3
+  completeness_coefficient: 0.33
+
+shmr_params:
+  method: "Li" # Li, custom_constant, custom_linear
+  custom_constant_mass_to_mass_ratio: 100
+  custom_linear_shmr_slope: 1.21
+  custom_linear_shmr_intercept: -0.55
+
+mock_comparison_options:
+  group_n_threshold: 5

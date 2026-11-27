@@ -1,2 +1,65 @@
 # kelpie
 The kelpie galaxy groupfinder
+
+## Install
+
+```bash
+pip install -e .
+```
+
+## Run from a config file
+
+Copy and edit [`examples/example_config.yaml`](examples/example_config.yaml), then:
+
+```bash
+kelpie path/to/config.yaml        # or: python -m kelpie path/to/config.yaml
+```
+
+This loads the catalogue, runs the finder and writes the membership and group-property
+parquet files given in `file_locations`. With `run_mock_comparison: True` (and
+`column_names.group_id` set) it also prints the S-score.
+
+The same thing from Python: `kelpie.run_from_config("config.yaml")`.
+
+## Run as a package
+
+Everything goes through `RedshiftCatalog`:
+
+```python
+from kelpie import RedshiftCatalog
+
+cat = RedshiftCatalog(ra, dec, redshift, stellar_mass, completeness=completeness)
+# or: RedshiftCatalog.from_file("cat.parquet", {"ra": "RAcen", "dec": "Deccen",
+#                                              "redshift": "Z", "stellar_mass": "stellar_mass"})
+
+cat.set_cosmology(h=0.6751, omega_matter=0.3121)
+cat.set_free_parameters(alpha=6.0, beta=2.3, completeness_coefficient=0.33)
+cat.set_shmr("Li")                       # or set_shmr("custom_constant", constant_ratio=100)
+cat.set_centre_definition("iter_centre") # or "bcg"
+cat.run()
+
+cat.galaxy_groups   # astropy Table: galaxy_id, kelpie_group_id
+cat.groups          # astropy Table: one row per group
+cat.save("members.parquet", "groups.parquet")
+```
+
+All setters return the catalogue, so calls can be chained. Re-running after changing
+the free parameters reuses the distances, KD-tree and lookup grids, so tuning on a mock
+is cheap.
+
+### Optimising on a mock
+
+`optimise_on_mock` tunes `alpha` and `beta` with scipy's Nelder-Mead to maximise the
+S-score. Both are kept in 1.0-10.0 and rounded to 2 significant figures, starting from
+the current values (6.0, 2.3 by default); `completeness_coefficient` is held fixed.
+
+```python
+mock = RedshiftCatalog(ra, dec, z, sm, mock_group_ids=true_ids)
+best = mock.optimise_on_mock()
+best["alpha"], best["beta"], best["s_score"]   # mock is left run at the best values
+```
+
+From a config, set `run_options.optimise_on_mock: True` (needs `column_names.group_id`);
+the outputs are written using the optimised parameters.
+
+Stellar masses are linear Msun/h by default; pass `stellar_mass_is_log=True` for log10 input.

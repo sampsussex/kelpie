@@ -1,8 +1,7 @@
 run_options:
   run_group_finder: True
   run_mock_comparison: False
-  optimse_on_mock: False
-  make_debug_plots: False
+  optimise_on_mock: False  # Nelder-Mead over alpha/beta (1-10, 2 s.f.); starts from threshold_model_params
 
 cosmology:
   h: 0.6751
@@ -13,19 +12,19 @@ column_names:
   ra: "RAcen"
   dec: "Deccen"
   redshift: "Z"
-  stellar_mass: "stellar_mass" # Logged?
+  stellar_mass: "stellar_mass" # linear Msun/h; set finder_options.stellar_mass_is_log if log10
   completeness: "completeness" # local galaxy incompleteness
-  group_id: #"id_fof"
+  group_id: #"id_fof"  # true group ids, only needed for mock comparison
 
 file_locations:
   galaxy_catalog_path: '/Users/sp624AA/Downloads/gama3/groupfinding_gama4_processed.parquet'
   galaxy_group_path: "kelpie_membership_GAMA.parquet"
   group_properties_path: "kelpie_groups_GAMA.parquet"
-  debug_plots_dir: "plots/"
 
 finder_options:
   max_iterations: 10
   centre_definition: "iter_centre" # bcg, iter_centre
+  stellar_mass_is_log: False
 
 threshold_model_params:
   alpha_threshold: 6.0
@@ -33,10 +32,10 @@ threshold_model_params:
   completeness_coefficient: 0.33
 
 shmr_params:
-  method: "Li" # Li, custom_constant, custom_linear
+  method: "Li" # Li, custom_constant (M_h = ratio * M_*)
   custom_constant_mass_to_mass_ratio: 100
-  custom_linear_shmr_slope: 1.21
-  custom_linear_shmr_intercept: -0.55
 
 mock_comparison_options:
   group_n_threshold: 5
+  optimiser_initial_step: 0.5
+  optimiser_max_evaluations: 200

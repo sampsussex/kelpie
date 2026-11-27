@@ -1,11 +1,12 @@
 import numpy as np
 from numba import njit, prange, float64, int64
-from cosmo_funcs import (
+from .cosmology import (
     get_all_comoving_distance,
     find_all_spherical_to_cartesian,
-    comoving_angles2projected_sep
+    comoving_angles2projected_sep,
+    spherical_to_cartesian,
 )
-from halo_p_M_funcs import find_p_M_precomputed, precompute_group_properties
+from .group_probability import find_p_M_precomputed, precompute_group_properties
 
 
 @njit(parallel=True, cache=True)
@@ -44,7 +45,7 @@ def compute_probabilities_parallel_gridded(
         )
         p_m = find_p_M_precomputed(
             sep, group_z, galaxy_z[gi],
-            rs, delta_bar, sigma_sqr, h, omega_matter
+            rs, delta_bar, sigma_sqr, omega_matter
         )
         # Apply completeness weighting
         probs[j] = p_m * (1.0 / galaxy_completeness[gi] ** completeness_coefficient)
@@ -157,7 +158,7 @@ def update_group_membership_halofinder_gridded(
     # group scalars + query-ball radii, ONCE (indexed by group_idx)
     (group_rs, group_delta_bar, group_sigma_sqr,
      group_r200, group_r_ball) = precompute_group_properties(
-        group_halo_mass, group_z, group_n_members, logM_grid, z_grid,
+        group_halo_mass, group_z, logM_grid, z_grid,
         rs_grid, delta_bar_grid, sigma_sqr_grid,
         h, omega_matter, r200_factor, n_sigma, threshold_beta,
     )
@@ -541,3 +542,190 @@ def apply_smf_correction(zs, z_corr_grid, correction_grid):
     """
     return np.interp(np.asarray(zs), z_corr_grid, correction_grid)
 
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Group centres and stellar-mass totals
+# ──────────────────────────────────────────────────────────────────────────────
+@njit(cache=True)
+def sort_and_build_segments(group_ids):
+    """
+    Sort galaxies by group id and return contiguous segments, one per group.
+
+    Returns
+    -------
+    order : indices that sort group_ids
+    unique_gids : group id of each segment (n_groups,)
+    starts, ends : segment bounds into `order` (ends exclusive)
+    """
+    n = group_ids.size
+    order = np.argsort(group_ids)
+    gid_sorted = group_ids[order]
+
+    if n == 0:
+        empty = np.empty(0, np.int64)
+        return order, empty, empty, empty
+
+    n_groups = 1
+    for i in range(1, n):
+        if gid_sorted[i] != gid_sorted[i - 1]:
+            n_groups += 1
+
+    starts = np.empty(n_groups, np.int64)
+    ends = np.empty(n_groups, np.int64)
+    unique_gids = np.empty(n_groups, np.int64)
+
+    gi = 0
+    starts[0] = 0
+    unique_gids[0] = gid_sorted[0]
+    for i in range(1, n):
+        if gid_sorted[i] != gid_sorted[i - 1]:
+            ends[gi] = i
+            gi += 1
+            starts[gi] = i
+            unique_gids[gi] = gid_sorted[i]
+    ends[gi] = n
+    return order, unique_gids, starts, ends
+
+
+@njit(cache=True)
+def calculate_iterative_centre_idx(ra_deg, dec_deg, weights):
+    """
+    Iteratively remove the member furthest from the weighted centre (on the
+    unit sphere) until two remain, then return the local index of the more
+    heavily weighted of those two.
+    """
+    n = ra_deg.size
+    if n == 0:
+        return -1
+    if n == 1:
+        return 0
+
+    coords = np.empty((n, 3), dtype=np.float64)
+    for i in range(n):
+        v = spherical_to_cartesian(ra_deg[i], dec_deg[i], 1.0)
+        coords[i, 0] = v[0]
+        coords[i, 1] = v[1]
+        coords[i, 2] = v[2]
+
+    alive = np.ones(n, dtype=np.bool_)
+    alive_count = n
+    while alive_count > 2:
+        wsum = 0.0
+        cx = 0.0
+        cy = 0.0
+        cz = 0.0
+        for i in range(n):
+            if alive[i]:
+                w = weights[i]
+                wsum += w
+                cx += coords[i, 0] * w
+                cy += coords[i, 1] * w
+                cz += coords[i, 2] * w
+        if wsum <= 0.0:
+            break
+        cx /= wsum
+        cy /= wsum
+        cz /= wsum
+
+        max_d = -1.0
+        max_i = -1
+        for i in range(n):
+            if alive[i]:
+                dx = coords[i, 0] - cx
+                dy = coords[i, 1] - cy
+                dz = coords[i, 2] - cz
+                d = dx * dx + dy * dy + dz * dz
+                if d > max_d:
+                    max_d = d
+                    max_i = i
+        if max_i < 0:
+            break
+        alive[max_i] = False
+        alive_count -= 1
+
+    best_i = -1
+    best_w = -np.inf
+    for i in range(n):
+        if alive[i] and weights[i] > best_w:
+            best_w = weights[i]
+            best_i = i
+    return best_i
+
+
+@njit(parallel=True)
+def get_group_centres(stellar_mass, ra, dec, z, group_ids, centre_definition_code):
+    """
+    Compute group centres, total stellar masses and multiplicities.
+
+    Parameters
+    ----------
+    stellar_mass : ndarray (n_galaxies,)
+        Linear stellar mass of each galaxy.
+    ra, dec, z : ndarray (n_galaxies,)
+        Galaxy positions and redshifts.
+    group_ids : ndarray (n_galaxies,)
+        Current group id of each galaxy.
+    centre_definition_code : int
+        0 = most massive galaxy (BCG), 1 = iterative stellar-mass-weighted centre.
+
+    Returns
+    -------
+    unique_gids, centre_ra, centre_dec, centre_z, group_stellar_mass,
+    group_sizes, centre_galaxy_idx : ndarrays (n_groups,)
+    """
+    order, unique_gids, starts, ends = sort_and_build_segments(group_ids)
+    n_groups = unique_gids.size
+
+    centre_ra = np.empty(n_groups, np.float64)
+    centre_dec = np.empty(n_groups, np.float64)
+    centre_z = np.empty(n_groups, np.float64)
+    group_stellar_mass = np.empty(n_groups, np.float64)
+    group_sizes = np.empty(n_groups, np.int64)
+    centre_idx = np.empty(n_groups, np.int64)
+
+    for g in prange(n_groups):
+        s = starts[g]
+        e = ends[g]
+        n_members = e - s
+        group_sizes[g] = n_members
+
+        sm_sum = 0.0
+        best_sm = -np.inf
+        best_j = order[s]
+        for k in range(s, e):
+            j = order[k]
+            sm = stellar_mass[j]
+            sm_sum += sm
+            if sm > best_sm:
+                best_sm = sm
+                best_j = j
+
+        if centre_definition_code == 1 and n_members > 2:
+            m_ra = np.empty(n_members, np.float64)
+            m_dec = np.empty(n_members, np.float64)
+            m_sm = np.empty(n_members, np.float64)
+            for k in range(n_members):
+                j = order[s + k]
+                m_ra[k] = ra[j]
+                m_dec[k] = dec[j]
+                m_sm[k] = stellar_mass[j]
+            local = calculate_iterative_centre_idx(m_ra, m_dec, m_sm)
+            if local >= 0:
+                best_j = order[s + local]
+
+        centre_idx[g] = best_j
+        centre_ra[g] = ra[best_j]
+        centre_dec[g] = dec[best_j]
+        centre_z[g] = z[best_j]
+        group_stellar_mass[g] = sm_sum
+
+    return (
+        unique_gids,
+        centre_ra,
+        centre_dec,
+        centre_z,
+        group_stellar_mass,
+        group_sizes,
+        centre_idx,
+    )

@@ -1,425 +1,273 @@
-# Yang 07/21 groupfinder
+"""
+kelpie: an iterative halo-based galaxy group finder (Yang+05/07/21 style).
+
+Two ways to run it:
+
+1. As a package, through :class:`RedshiftCatalog`::
+
+       from kelpie import RedshiftCatalog
+
+       cat = RedshiftCatalog(ra, dec, redshift, stellar_mass, completeness=comp)
+       cat.set_cosmology(h=0.6751, omega_matter=0.3121)
+       cat.set_free_parameters(alpha=6.0, beta=2.3, completeness_coefficient=0.33)
+       cat.run()
+       cat.galaxy_groups   # astropy Table: galaxy_id, kelpie_group_id
+       cat.groups          # astropy Table: one row per group
+
+2. From a YAML config file::
+
+       kelpie path/to/config.yaml          # console script
+       python -m kelpie path/to/config.yaml
+
+   or from Python: ``kelpie.run_from_config("config.yaml")``.
+"""
+
+import logging
+from pathlib import Path
+
 import numpy as np
 from astropy.table import Table
 from numba_kdtree import KDTree
-import logging
-from pathlib import Path
-import matplotlib.pyplot as plt
-from cosmology import (
-    get_all_comoving_distance,
-    find_all_spherical_to_cartesian,
-)
-from group_membership import (
+
+from .bijective_matching import s_score as _s_score
+from .cosmology import find_all_spherical_to_cartesian, get_all_comoving_distance
+from .group_membership import (
+    apply_smf_correction,
+    build_smf_correction_grid,
     get_group_centres,
+    stellar2halo_mass_li,
+    update_group_membership_halofinder_gridded,
 )
-from group_membership import update_group_membership_halofinder_gridded, stellar2halo_mass_li, build_smf_correction_grid, apply_smf_correction
-from cosmology import find_halo_r, build_lookup_grids
-from utils import ConfigReader
-from bijective_matching import s_score
+from .group_probability import build_lookup_grids, find_halo_r
+from .utils import ConfigReader
+
+logger = logging.getLogger("kelpie")
+
+SHMR_METHODS = ("Li", "custom_constant")
+_SHMR_ALIASES = {
+    "li": "Li",
+    "custom_constant": "custom_constant",
+    "constant": "custom_constant",
+}
+CENTRE_DEFINITIONS = ("bcg", "iter_centre")
+PARAMETER_BOUNDS = ((1.0, 10.0), (1.0, 10.0))  # (alpha, beta) search range for optimise_on_mock
+
+
+def _round_sf(x, sig=2):
+    """Round x to `sig` significant figures."""
+    x = float(x)
+    if x == 0.0:
+        return 0.0
+    return round(x, sig - 1 - int(np.floor(np.log10(abs(x)))))
+
 
 # ------------------------
-# Set up logging
+# Kelpie: parameters + algorithm steps
 # ------------------------
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
-)
+class Kelpie:
+    """
+    Holds the group finder's parameters and the individual algorithm steps.
 
-
-# ------------------------
-# Halofinder Class
-# ------------------------
-class HaloFinder:
-    _shared_cache = {}
+    Galaxy data (``ra``, ``dec``, ``zobs``, ``stellar_mass``, ``completeness``,
+    ``gal_ids``) are supplied by a subclass, normally :class:`RedshiftCatalog`.
+    Every ``set_*`` method returns ``self`` so calls can be chained.
+    """
 
     def __init__(self):
-        logging.info("Initializing HaloFinder...")
+        # Defaults (match examples/example_config.yaml)
+        self.h = 0.6751
+        self.omega_matter = 0.3121
+        self.max_iterations = 10
+        self.set_centre_definition("iter_centre")
+        self.alpha_threshold = 6.0
+        self.beta_threshold = 2.3
+        self.completeness_coefficient = 0.33
+        self.shmr_method = "Li"
+        self.mass_to_mass_ratio_constant = None
+        self.bijective_matching_group_n_threshold = 5
+        self.id_group_sky = None
 
-        # Initialize iteration tracking
+        # Data-dependent precomputations (comoving distances, KD-tree, grids),
+        # reused across runs as long as the cosmology is unchanged.
+        self._precomputed = {}
+        self._reset_iteration_state()
+
+    # ---- parameter setters -------------------------------------------------
+
+    def set_cosmology(self, h, omega_matter):
+        """Set flat-LCDM cosmology. Invalidates cached distances/grids."""
+        if (h, omega_matter) != (self.h, self.omega_matter):
+            self._precomputed = {
+                k: v for k, v in self._precomputed.items() if k == "smf_correction"
+            }
+        self.h = float(h)
+        self.omega_matter = float(omega_matter)
+        return self
+
+    def set_free_parameters(self, alpha=None, beta=None, completeness_coefficient=None):
+        """Set the tunable threshold-model parameters (None leaves a value unchanged)."""
+        if alpha is not None:
+            self.alpha_threshold = float(alpha)
+        if beta is not None:
+            self.beta_threshold = float(beta)
+        if completeness_coefficient is not None:
+            self.completeness_coefficient = float(completeness_coefficient)
+        return self
+
+    def set_shmr(self, method="Li", constant_ratio=None):
+        """
+        Choose the stellar-to-halo mass relation.
+
+        method : "Li"               Li+2023 relation (default)
+                 "custom_constant"  log10(M_h) = log10(M_* x constant_ratio)
+        """
+        key = _SHMR_ALIASES.get(str(method).lower())
+        if key is None:
+            raise ValueError(f"Unsupported SHMR method '{method}'. Expected one of: {SHMR_METHODS}.")
+        if key == "custom_constant" and constant_ratio is None:
+            raise ValueError("SHMR method 'custom_constant' needs constant_ratio.")
+        self.shmr_method = key
+        self.mass_to_mass_ratio_constant = constant_ratio
+        return self
+
+    def set_centre_definition(self, centre_definition):
+        """Group centre: "bcg" (most massive galaxy) or "iter_centre" (iterative)."""
+        centre_definition = str(centre_definition).lower()
+        if centre_definition not in CENTRE_DEFINITIONS:
+            raise ValueError(
+                f"Unsupported centre_definition='{centre_definition}'. "
+                f"Expected one of: {CENTRE_DEFINITIONS}."
+            )
+        self.centre_definition = centre_definition
+        self.centre_definition_code = 0 if centre_definition == "bcg" else 1
+        return self
+
+    def set_max_iterations(self, max_iterations):
+        self.max_iterations = int(max_iterations)
+        return self
+
+    def set_mock_ids(self, mock_ids):
+        """True (mock) group id for each galaxy, used by :meth:`s_score`."""
+        mock_ids = np.asarray(mock_ids, dtype="int64")
+        if mock_ids.shape != self.gal_ids.shape:
+            raise ValueError("mock_ids must have one entry per galaxy.")
+        self.id_group_sky = mock_ids
+        return self
+
+    def set_bijective_matching_multiplicity_threshold(self, multiplicity_threshold):
+        """Minimum group size counted in the bijective matching / S-score."""
+        self.bijective_matching_group_n_threshold = int(multiplicity_threshold)
+        return self
+
+    # ---- algorithm steps ---------------------------------------------------
+
+    def _reset_iteration_state(self):
         self.iteration_counter = 0
         self.iteration_group_membership = {}
         self.iteration_central_assignment = {}
         self.iteration_satellite_assignment = {}
         self.active_group_ids = None
-        self.max_iterations = 10
-    
-
-    def set_shmr(method, slope = None, interecpt = None, constant_ratio = None):
-        return NotImplementedError
-
-
-    def set_centre_definition(centre_definition):
-        raise NotImplementedError
-
-
-    def set_max_iterations(max_iterations):
-        raise NotImplementedError
-
-
-    def set_free_parameters(alpha, beta, completeness_gamma):
-        raise NotImplementedError
-
-
-    def set_mock_ids(mock_ids):
-        raise NotImplementedError
-
-
-    def set_bijective_matching_multilicity_threshold(multiplicty_comparison_threshold):
-        raise NotImplementedError
-
-
-    def set_cosmology(h, omega_matter):
-        raise NotImplementedError
-    
-
-    def load_from_config(self, config_reader):
-        """
-        Initialize HaloFinder with configuration from ConfigReader.
-
-        Args:
-            config_reader (ConfigReader): An instance of ConfigReader with loaded configuration
-        """
-        logging.info("Loading using config...")
-
-        # Get run options from config
-        run_options = config_reader.get_run_options()
-        self.make_plots = run_options.get("make_plots", True)
-        self.use_shared_cache = run_options.get(
-            "optimise_on_mock", False
-        )
-
-        self.mass_assignment_mode = run_options["mode"]
-        self.run_mock_comparion = run_options["run_mock_comparison"]
-        self.optimse_on_mock = run_options["optimse_on_mock"]
-        # Get cosmology options from config
-        cosmology = config_reader.get_cosmology()
-        self.h = cosmology["h"]
-
-        self.omega_matter = cosmology["omega_matter"]
-
-        # Get setup options from config
-        finder_options = config_reader.get_finder_options()
-        threshold_options = config_reader.get_threshold_model_params()
-        shmr_params = config_reader.get_shmr_params()
-
-
-        self.max_iterations = finder_options["max_iterations"]
-        self.centre_definition = finder_options.get("centre_definition", "bcg").lower()
-        if self.centre_definition not in ("bcg", "iter_centre"):
-            raise ValueError(
-                f"Unsupported finder_options.centre_definition='{self.centre_definition}'. "
-                "Expected one of: bcg, iter_centre."
-            )
-        self.centre_definition_code = 0 if self.centre_definition == "bcg" else 1
-
-        self.alpha_threshold = threshold_options["alpha_threshold"]
-        self.beta_threshold = threshold_options["beta_threshold"]
-        self.completeness_coefficient = threshold_options.get(
-            "completeness_coefficient", 0.0
-        )
-
-        self.shmr_slope = shmr_params["shmr_slope"]
-        self.shmr_intercept = shmr_params["shmr_intercept"]
-        self.shmr_method = shmr_params.get("method", "linear")
-
-
-        # Get file paths from config
-        file_locations = config_reader.get_file_locations()
-        self.data_load_path = file_locations["galaxy_catalog_path"]
-        configured_group_save_path = Path(file_locations["galaxy_group_path"])
-        self.save_path = str(configured_group_save_path.with_suffix(".parquet"))
-        default_group_properties_path = str(
-            Path(self.save_path).with_suffix("").with_name(
-                f"{Path(self.save_path).with_suffix('').name}_properties"
-            )
-        ) + ".parquet"
-        configured_group_properties_path = file_locations.get(
-            "group_properties_path", default_group_properties_path
-        )
-        self.group_properties_save_path = str(
-            Path(configured_group_properties_path).with_suffix(".parquet")
-        )
-        self.plot_save_dir = file_locations["plots_dir"]
-
-        # Get mock comparison options
-        mock_options = config_reader.get_mock_comparison_options()
-        self.bijective_matching_group_n_threshold = mock_options["group_n_threshold"]
-
-        # Store the config reader for potential future use
-        self.config_reader = config_reader
-
-
-        self.mass_to_mass_ratio_constant = # TODO
-        
-        logging.info(f"Max iterations set to {self.max_iterations}")
-        logging.info(f"Mass assignemnt mode set to {self.mass_assignment_mode}")
-        logging.info(f"Data load path: {self.data_load_path}")
-        logging.info(f"Save path: {self.save_path}")
-        logging.info(f"HaloFinder Initialised.")
-
-    def _cache_key(self):
-        return (
-            self.data_load_path,
-            self.omega_matter,
-            self.h,
-            self.mass_assignment_mode,
-            self.config_reader.get_column_names().get("completeness"),
-        )
-
-    def _get_cache(self):
-        if not self.use_shared_cache:
-            return None
-        return self._shared_cache.setdefault(self._cache_key(), {})
-
-    def load_catalogue_data(self):
-        """
-        Load catalogue data using configuration from ConfigReader.
-        Supports different data formats based on column mappings in config.
-        """
-        logging.info(f"Loading catalogue data from: {self.data_load_path}")
-
-        cache = self._get_cache()
-        if cache and "catalogue" in cache:
-            cached = cache["catalogue"]
-            self.gal_ids = cached["gal_ids"].copy()
-            self.zobs = cached["zobs"].copy()
-            self.ra = cached["ra"].copy()
-            self.dec = cached["dec"].copy()
-            self.completeness = cached["completeness"].copy()
-            self.stellar_mass = cached["stellar_mass"].copy()
-            self.id_group_sky = cached["id_group_sky"].copy()
-            logging.info("Loaded catalogue data from cache.")
-            return
-
-        # Load the data
-        data = Table.read(self.data_load_path)
-        logging.info(f"Data loaded with {len(data)} rows")
-
-        # Get column name mappings from config
-        column_names = self.config_reader.get_column_names()
-
-        # Extract data using configured column names
-        try:
-            # Required columns
-            self.gal_ids = np.array(data[column_names["galaxy_id"]], dtype="int64")
-            self.zobs = np.array(data[column_names["redshift"]], dtype="float64")
-            self.ra = np.array(data[column_names["ra"]], dtype="float64")
-            self.dec = np.array(data[column_names["dec"]], dtype="float64")
-            completeness_column = column_names.get("completeness")
-            if completeness_column is None:
-                self.completeness = np.ones(len(self.gal_ids), dtype="float64")
-            else:
-                self.completeness = np.array(
-                    data[completeness_column], dtype="float64"
-                )
-            if self.mass_assignment_mode == "shmr":
-                self.stellar_mass = np.array(
-                    data[column_names["stellar_mass"]], dtype="float64"
-                )
-
-            # Handle group ID - might be same as galaxy ID for some datasets
-            if "group_id" in column_names and column_names["group_id"] in data.colnames:
-                self.id_group_sky = np.array(
-                    data[column_names["group_id"]], dtype="int64"
-                )
-            else:
-                run_options = self.config_reader.get_run_options()
-                if (
-                    run_options.get("run_mock_comparison")
-                    or run_options.get("optimise_on_mock")
-                ):
-                    raise ValueError(
-                        "Mock comparison requires a group_id column in the input data."
-                    )
-                logging.warning("No group ID column found")
-
-
-        except KeyError as e:
-            logging.error(f"Column not found in data: {e}")
-            logging.error(f"Available columns: {data.colnames}")
-            raise KeyError(f"Required column {e} not found in catalogue data")
-
-        # Clean up memory
-        del data
-
-        # Log what was loaded
-        logging.info(f"Galaxy data extracted: {len(self.gal_ids)} galaxies")
-
-        if cache is not None:
-            cache_catalogue = {
-                "gal_ids": self.gal_ids.copy(),
-                "zobs": self.zobs.copy(),
-                "ra": self.ra.copy(),
-                "dec": self.dec.copy(),
-                "completeness": self.completeness.copy(),
-                "id_group_sky": self.id_group_sky.copy(),
-                "stellar_mass": self.stellar_mass.copy()
-            }
-            cache["catalogue"] = cache_catalogue
-
 
     def get_all_comoving_distances(self):
-        logging.info("Generating comoving distances for each galaxy...")
-        cache = self._get_cache()
-        if cache and "comoving_distances" in cache:
-            self.gal_DMs = cache["comoving_distances"].copy()
-            logging.info("Loaded comoving distances from cache.")
+        if "comoving_distances" in self._precomputed:
+            self.gal_DMs = self._precomputed["comoving_distances"]
             return
+        logger.info("Generating comoving distances for each galaxy...")
         self.gal_DMs = get_all_comoving_distance(self.zobs, self.omega_matter)
-        logging.info("Comoving distances generated.")
-        if cache is not None:
-            cache["comoving_distances"] = self.gal_DMs.copy()
+        self._precomputed["comoving_distances"] = self.gal_DMs
 
     def create_KDE_tree(self):
-        logging.info("Creating KDE of catalouge...")
-        cache = self._get_cache()
-        if cache and "kde_tree" in cache:
-            self.gal_kde_tree = cache["kde_tree"]
-            logging.info("Loaded KDE Tree from cache.")
+        if "kde_tree" in self._precomputed:
+            self.gal_kde_tree = self._precomputed["kde_tree"]
             return
+        logger.info("Creating KD-tree of catalogue...")
         coords = find_all_spherical_to_cartesian(self.ra, self.dec, self.gal_DMs)
         self.gal_kde_tree = KDTree(coords)
-        logging.info("KDE Tree successfully created")
-        if cache is not None:
-            cache["kde_tree"] = self.gal_kde_tree
+        self._precomputed["kde_tree"] = self.gal_kde_tree
 
-
-    
     def generate_smhr_redshift_correction_factor_grid(self):
-        logging.info("Generating SHMR redshift correction factor grid...")
-        self.shmr_correction_z_grid, self.shmr_correction_stellarmass_grid = build_smf_correction_grid(self.zobs, np.log10(self.stellar_mass))
-        logging.info("SHMR redshift correction factor grid generated.")
+        if "smf_correction" not in self._precomputed:
+            logger.info("Generating SHMR redshift correction factor grid...")
+            self._precomputed["smf_correction"] = build_smf_correction_grid(
+                self.zobs, np.log10(self.stellar_mass)
+            )
+        self.shmr_correction_z_grid, self.shmr_correction_factor_grid = self._precomputed[
+            "smf_correction"
+        ]
 
-
+    def build_halofinder_lookup_grids(self):
+        if "lookup_grids" not in self._precomputed:
+            self._precomputed["lookup_grids"] = build_lookup_grids(
+                h=self.h,
+                omega_matter=self.omega_matter,
+                z_range=(self.zobs.min(), self.zobs.max()),
+            )
+        (
+            self.lookupgrid_logM,
+            self.lookupgrid_z,
+            self.lookupgrid_rs,
+            self.lookupgrid_delta_bar,
+            self.lookupgrid_sigma_jeans,
+        ) = self._precomputed["lookup_grids"]
 
     def initial_group_central_satellite_assignment(self):
-        """
-        Assign all galaxies as centrals in the first iteration.
-        """
-        logging.info("Assigning initial central and satellite galaxies...")
-        self.gal_is_central = np.ones(
-            len(self.gal_ids), dtype=bool
-        )  # All galaxies are considered centrals initially
-        self.gal_is_satellite = np.zeros(
-            len(self.gal_ids), dtype=bool
-        )  # No satellites initially
-        self.group_ids = np.arange(
-            len(self.gal_ids), dtype="int64"
-        )  # Each galaxy is its own group initially
-        self.iteration_group_membership[str(self.iteration_counter)] = (
-            self.group_ids.copy()
-        )
-        self.iteration_central_assignment[str(self.iteration_counter)] = (
-            self.gal_is_central.copy()
-        )
-        self.iteration_satellite_assignment[str(self.iteration_counter)] = (
-            self.gal_is_satellite.copy()
-        )
-        logging.info("Initial central and satellite assignment complete.")
+        """Every galaxy starts as the central of its own group."""
+        n = len(self.gal_ids)
+        self.gal_is_central = np.ones(n, dtype=bool)
+        self.gal_is_satellite = np.zeros(n, dtype=bool)
+        self.group_ids = np.arange(n, dtype="int64")
+        self._record_iteration(self.group_ids)
 
-    def update_group_luminosity_and_centres(self):
-        logging.info(
-            "Updating group properites and centres..."
-        )
+    def _record_iteration(self, members):
+        key = str(self.iteration_counter)
+        self.iteration_group_membership[key] = members.copy()
+        self.iteration_central_assignment[key] = self.gal_is_central.copy()
+        self.iteration_satellite_assignment[key] = self.gal_is_satellite.copy()
 
-        stellar_mass = self.stellar_mass if self.mass_assignment_mode == "shmr" else np.ones_like(self.gal_luminosities)
+    def update_group_centres(self):
         (
             self.unique_groups,
             self.group_centres_ra,
             self.group_centres_dec,
             self.group_centres_z,
-            self.group_luminosities,
             self.group_stellar_masses,
-            self.group_stellar_mass_3_biggest,
-            self.group_bcg_abs_mag,
             self.group_sizes,
-            self.group_bcg_is_red,
+            self.group_centre_galaxy_idx,
         ) = get_group_centres(
-            self.gal_luminosities,
-            stellar_mass,
-            self.abs_mag,
-            self.is_red,
+            self.stellar_mass,
             self.ra,
             self.dec,
             self.zobs,
             self.group_ids,
-            self.lf_phi_star,
-            self.lf_M_star,
-            self.lf_alpha,
-            self.mag_limit,
-            self.omega_matter,
-            self.h,
-            self.abs_mag_sun,
             self.centre_definition_code,
         )
-        logging.info("Group properties and centres updated.")
 
     def update_group_halo_masses(self):
-
-        logging.info('Finding stellar mass correction factor')
-        stellar_mass_corr_factors = apply_smf_correction(self.group_centres_z, self.shmr_correction_z_grid, self.shmr_correction_stellarmass_grid)
-
-        self.group_stellar_masses = self.group_stellar_masses * stellar_mass_corr_factors
-        
-        logging.info('Stellar mass correction factor found')
+        """Correct group stellar masses for incompleteness, then apply the SHMR."""
+        corr = apply_smf_correction(
+            self.group_centres_z, self.shmr_correction_z_grid, self.shmr_correction_factor_grid
+        )
+        self.group_stellar_masses = self.group_stellar_masses * corr
 
         if self.shmr_method == "Li":
-            logging.info("Using Li SHMR with group stellar mass galaxies as input")
             self.group_halo_masses = stellar2halo_mass_li(self.group_stellar_masses, self.h)
-
-        if self.shmr_method == "constant":
-            logging.info("Using constant SHMR ML ratio with group stellar mass galaxies as input")
-            self.group_halo_masses = np.log10(self.group_stellar_masses * self.mlratio_constant)
-
-        logging.info("Halo masses updated.")
-
-    
-    def build_halofinder_lookup_grids(self):
-        logging.info("Building lookup grids for halo finder...")
-        cache = self._get_cache()
-        # Check if lookup grids are already cached
-        if cache and "lookup_grids" in cache:
-            cached = cache["lookup_grids"]
-            self.lookupgrid_logM = cached["lookgrid_logM"].copy()
-            self.lookupgrid_z = cached["lookgrid_z"].copy()
-            self.lookupgrid_rs_dm = cached["lookgrid_rs_dm"].copy()
-            self.lookupgrid_rs_sat = cached["lookgrid_rs_sat"].copy()
-            self.lookupgrid_delta_bar_dm = cached["lookgrid_delta_bar_dm"].copy()
-            self.lookupgrid_sigma_jeans = cached["lookgrid_sigma_jeans"].copy()
-            logging.info("Loaded lookup grids from cache.")
-            return
-        (self.lookupgrid_logM, self.lookupgrid_z, self.lookupgrid_rs_dm, 
-         self.lookupgrid_rs_sat, self.lookupgrid_delta_bar_dm, self.lookupgrid_delta_bar_sat, 
-         self.lookupgrid_sigma_yang, self.lookupgrid_sigma_jeans) = build_lookup_grids(h = self.h, omega_matter=self.omega_matter, z_range = (self.zobs.min(), self.zobs.max()))
-        logging.info("Lookup grids built.")
-        if cache is not None:
-            cache["lookup_grids"] = {
-                "lookgrid_logM": self.lookupgrid_logM.copy(),
-                "lookgrid_z": self.lookupgrid_z.copy(),
-                "lookgrid_rs_dm": self.lookupgrid_rs_dm.copy(),
-                "lookgrid_rs_sat": self.lookupgrid_rs_sat.copy(),
-                "lookgrid_delta_bar_dm": self.lookupgrid_delta_bar_dm.copy(),
-                "lookgrid_sigma_jeans": self.lookupgrid_sigma_jeans.copy(),
-            }
-
-
-
-    def apply_halo_finder(self):
-        logging.info("Performing iteration of group finder")
-        if self.mass_assignment_mode in ("shmr", "lhmr", "red_blue_lhmr"):
-            use_active_groups = self.active_group_ids is not None
-            if use_active_groups:
-                logging.info(
-                    "Restricting group updates to %d groups with prior membership changes",
-                    len(self.active_group_ids),
-                )
-            active_group_ids = (
-                self.active_group_ids
-                if use_active_groups
-                else np.empty(0, dtype=np.int64)
+        elif self.shmr_method == "custom_constant":
+            self.group_halo_masses = np.log10(
+                self.group_stellar_masses * self.mass_to_mass_ratio_constant
             )
         else:
-            active_group_ids = np.empty(0, dtype=np.int64)
-            use_active_groups = False
+            raise ValueError(f"Unsupported SHMR method '{self.shmr_method}'.")
+
+    def apply_halo_finder(self):
+        use_active_groups = self.active_group_ids is not None
+        active_group_ids = (
+            self.active_group_ids if use_active_groups else np.empty(0, dtype=np.int64)
+        )
+        if use_active_groups:
+            logger.info(
+                "Restricting group updates to %d groups with prior membership changes",
+                len(active_group_ids),
+            )
 
         self.new_members, self.gal_is_central, self.gal_is_satellite = (
             update_group_membership_halofinder_gridded(
@@ -437,7 +285,6 @@ class HaloFinder:
                 self.gal_kde_tree,
                 self.gal_is_central,
                 self.gal_is_satellite,
-                self.stellar_mass,
                 self.alpha_threshold,
                 self.beta_threshold,
                 self.completeness_coefficient,
@@ -447,195 +294,455 @@ class HaloFinder:
                 use_active_groups,
                 self.lookupgrid_logM,
                 self.lookupgrid_z,
-                self.lookupgrid_rs_sat,
-                self.lookupgrid_delta_bar_sat,
+                self.lookupgrid_rs,
+                self.lookupgrid_delta_bar,
                 self.lookupgrid_sigma_jeans,
             )
-        )
-        logging.info(
-            f"Groupfinder iteration complete, number of groups found: {len(np.unique(self.new_members))}"
-        )
-            
-
-    def save_galaxy_groups(self):
-        logging.info(f"Saving galaxy groups at the location: {self.save_path}")
-        galaxy_groups_table = Table(
-            {
-                "galaxy_id": self.gal_ids,
-                "kelpie_group_id": self.group_ids,
-            }
-        )
-        galaxy_groups_table.write(
-            self.save_path, format="parquet", overwrite=True
-        )
-
-        logging.info(
-            f"Saving group properties at the location: {self.group_properties_save_path}"
-        )
-        group_radii_mpc = find_halo_r(
-            self.group_halo_masses, self.group_centres_z, self.omega_matter
-        ) / self.h
-        group_properties_table = Table(
-            {
-                "group_id": self.unique_groups,
-                "centre_ra": self.group_centres_ra,
-                "centre_dec": self.group_centres_dec,
-                "centre_redshift": self.group_centres_z,
-                "halo_mass": self.group_halo_masses,
-                "radius": group_radii_mpc,
-                "stellar_mass": self.group_stellar_masses,
-                "multiplicity": self.group_sizes,
-            }
-        )
-        group_properties_table.write(
-            self.group_properties_save_path,
-            format="parquet",
-            overwrite=True,
         )
 
     def iterate_halo_finder(self):
         self.active_group_ids = None
-
         while self.iteration_counter < self.max_iterations:
             self.iteration_counter += 1
-            logging.info(f"Starting iteration number : {self.iteration_counter}...")
             self.apply_halo_finder()
-            changed_group_values = np.sum(self.new_members != self.group_ids)
-            logging.info(
-                f"{changed_group_values} galaxies have changed group membership last iteration"
+            changed_mask = self.new_members != self.group_ids
+            n_changed = int(changed_mask.sum())
+            logger.info(
+                "Iteration %d: %d galaxies changed group, %d groups",
+                self.iteration_counter,
+                n_changed,
+                len(np.unique(self.new_members)),
             )
-            if changed_group_values == 0:
-                logging.info(
-                    f"Ending finder iteration, no changes in membership detected"
-                )
+            if n_changed == 0:
+                logger.info("Converged: no membership changes.")
                 break
-            else:
-                changed_mask = self.new_members != self.group_ids
-                groups_with_removed_members = self.group_ids[changed_mask]
-                groups_with_added_members = self.new_members[changed_mask]
-                self.active_group_ids = np.unique(
-                    np.concatenate(
-                        (groups_with_removed_members, groups_with_added_members)
-                    )
-                )
 
-                self.iteration_group_membership[str(self.iteration_counter)] = (
-                    self.new_members.copy()
-                )
-                self.group_ids = self.new_members.copy()
-                self.update_group_luminosity_and_centres()
-                self.update_group_halo_masses()
-                logging.info(f"Iteration number : {self.iteration_counter} complete")
-                if self.iteration_counter >= self.max_iterations:
-                    logging.info("Max number of iterations complete, ending finder.")
-        self.save_galaxy_groups()
+            self.active_group_ids = np.unique(
+                np.concatenate((self.group_ids[changed_mask], self.new_members[changed_mask]))
+            )
+            self._record_iteration(self.new_members)
+            self.group_ids = self.new_members.copy()
+            self.update_group_centres()
+            self.update_group_halo_masses()
+        else:
+            logger.info("Reached max_iterations=%d.", self.max_iterations)
 
     def s_score(self):
-        """
-        Calculate the s-score for the current group assignment.
-        The s-score is a measure of the quality of the group assignment.
-        """
-        logging.info("Calculating s-score for current group assignment...")
+        """Robotham+2011 S-score of the current grouping against the mock group ids."""
+        if self.id_group_sky is None:
+            raise ValueError(
+                "No mock group ids set: pass mock_group_ids to RedshiftCatalog or call set_mock_ids()."
+            )
+        if not hasattr(self, "group_ids"):
+            raise RuntimeError("Run the group finder before calculating the S-score.")
+        score, e_tot, q_tot = _s_score(
+            self.group_ids, self.id_group_sky, self.bijective_matching_group_n_threshold
+        )
+        logger.info("S-score: %.6f (E_tot %.6f, Q_tot %.6f)", score, e_tot, q_tot)
+        self.s_tot = score
+        return score
 
-        # Calculate S-score
-        score, e_tot, q_tot = s_score(self.group_ids, self.id_group_sky, 5)
-        logging.info(
-            f"S-score calculated: {score:.6f}, e_tot: {e_tot:.6f}, q_tot: {q_tot:.6f}"
+    def optimise_on_mock(
+        self,
+        mock_ids=None,
+        initial_guess=None,
+        bounds=PARAMETER_BOUNDS,
+        initial_step=0.5,
+        max_evaluations=200,
+    ):
+        """
+        Tune ``alpha`` and ``beta`` to maximise the S-score against the mock
+        group ids, using scipy's Nelder-Mead.
+
+        Both parameters are rounded to 2 significant figures before every
+        evaluation (and the simplex stops once it has shrunk below that
+        resolution), so the optimiser never spends runs on differences
+        smaller than 0.1. ``completeness_coefficient`` is held fixed.
+
+        Parameters
+        ----------
+        mock_ids : array-like, optional
+            True group ids; if omitted, the ones already set are used.
+        initial_guess : (alpha, beta), optional
+            Starting point; defaults to the current parameters (6.0, 2.3 unless changed).
+        bounds : ((lo, hi), (lo, hi))
+            Allowed range for alpha and beta, default 1.0-10.0 for both.
+        initial_step : float
+            Size of the starting simplex along each parameter.
+        max_evaluations : int
+            Cap on the number of distinct group-finder runs.
+
+        Returns
+        -------
+        dict with ``alpha``, ``beta``, ``s_score``, ``n_runs``, ``history``
+        (list of (alpha, beta, s_score)) and ``result`` (the scipy result).
+        The catalogue is left run at the best parameters.
+        """
+        from scipy.optimize import minimize
+
+        if mock_ids is not None:
+            self.set_mock_ids(mock_ids)
+        if self.id_group_sky is None:
+            raise ValueError("optimise_on_mock needs mock group ids (pass mock_ids or set_mock_ids()).")
+
+        x0 = np.array(
+            initial_guess if initial_guess is not None else (self.alpha_threshold, self.beta_threshold),
+            dtype=float,
+        )
+        lo = np.array([b[0] for b in bounds], dtype=float)
+        hi = np.array([b[1] for b in bounds], dtype=float)
+        x0 = np.clip(x0, lo, hi)
+
+        # Start from a simplex that steps away from x0, towards the interior of the bounds.
+        simplex = [x0]
+        for i in range(2):
+            v = x0.copy()
+            v[i] = v[i] + initial_step if v[i] + initial_step <= hi[i] else v[i] - initial_step
+            simplex.append(v)
+
+        scores = {}
+
+        def objective(x):
+            alpha, beta = (_round_sf(np.clip(v, l, h)) for v, l, h in zip(x, lo, hi))
+            key = (alpha, beta)
+            if key not in scores:
+                self.set_free_parameters(alpha=alpha, beta=beta).run()
+                scores[key] = self.s_score()
+                logger.info("optimise_on_mock: alpha=%.2g beta=%.2g -> S=%.4f", alpha, beta, scores[key])
+            return -scores[key]
+
+        result = minimize(
+            objective,
+            x0,
+            method="Nelder-Mead",
+            bounds=list(zip(lo, hi)),
+            options={
+                "initial_simplex": np.array(simplex),
+                # 2 s.f. on values in [1, 10) is a resolution of 0.1, so stop once
+                # the simplex is within half of that.
+                "xatol": 0.05,
+                "fatol": 1e-4,
+                "maxfev": max_evaluations,
+            },
         )
 
-        self.s_tot = score
+        (best_alpha, best_beta), best_score = max(scores.items(), key=lambda kv: kv[1])
+        self.set_free_parameters(alpha=best_alpha, beta=best_beta)
+        if (self.alpha_threshold, self.beta_threshold) != list(scores)[-1]:
+            self.run()
+        self.s_score()
+        logger.info(
+            "optimise_on_mock finished after %d runs: alpha=%.2g beta=%.2g S=%.4f",
+            len(scores), best_alpha, best_beta, best_score,
+        )
+        return {
+            "alpha": best_alpha,
+            "beta": best_beta,
+            "s_score": best_score,
+            "n_runs": len(scores),
+            "history": [(a, b, s) for (a, b), s in scores.items()],
+            "result": result,
+        }
 
 
-class RunHaloFinder(HaloFinder):
-    def __init__(self, config_reader):
-        """
-        Initialize HaloFinder with configuration from ConfigReader.
-
-        Args:
-            config_reader (ConfigReader): An instance of ConfigReader with loaded configuration
-        """
-        super().__init__(config_reader)
+class RunKelpie(Kelpie):
+    """Orchestrates the :class:`Kelpie` steps into a full run."""
 
     def run(self):
-        logging.info("Running the Halo Finder...")
-        self.load_catalogue_data()
+        """
+        Run the group finder. Can be called repeatedly (e.g. after changing
+        free parameters); expensive precomputations are reused.
 
-
+        Returns
+        -------
+        self, with ``galaxy_groups`` and ``groups`` tables populated.
+        """
+        logger.info(
+            "Running kelpie on %d galaxies (alpha=%s, beta=%s, completeness_coefficient=%s, SHMR=%s)",
+            len(self.gal_ids),
+            self.alpha_threshold,
+            self.beta_threshold,
+            self.completeness_coefficient,
+            self.shmr_method,
+        )
+        self._reset_iteration_state()
         self.generate_smhr_redshift_correction_factor_grid()
-            
-
         self.get_all_comoving_distances()
         self.create_KDE_tree()
-        self.initial_group_central_satellite_assignment()
-        self.update_group_halo_masses()
         self.build_halofinder_lookup_grids()
-        logging.info(f"Tunable parameters for this run:")
-        logging.info(f"alpha threshold: {self.alpha_threshold}")
-        logging.info(f"beta threshold: {self.beta_threshold}")
-        logging.info(f"Completeness coefficient: {self.completeness_coefficient}")
-        self.iterate_halo_finder()
-        if self.run_mock_comparion == True:
-            self.s_score()
-        elif self.optimse_on_mock == True:
-            self.s_score()
-        logging.info("Halo Finder run complete.")
-
-    def load(self):
-        logging.info("Running the Halo Finder...")
-        self.load_catalogue_data()
-
-
-    def run_no_load(self):
-        logging.info("Running the Halo Finder...")
-        if self.mass_assignment_mode == "abundance_match":
-            self.generate_hmf()
-        if self.mass_assignment_mode == 'shmr':
-            self.generate_smhr_redshift_correction_factor_grid()
-            
-
-        self.get_all_comoving_distances()
-        self.create_KDE_tree()
         self.initial_group_central_satellite_assignment()
-        self.update_group_luminosity_and_centres()
-
+        self.update_group_centres()
         self.update_group_halo_masses()
-        self.build_halofinder_lookup_grids()
-        logging.info(f"Tunable parameters for this run:")
-        logging.info(f"alpha threshold: {self.alpha_threshold}")
-        logging.info(f"beta threshold: {self.beta_threshold}")
-
-        logging.info(f"Completeness coefficient: {self.completeness_coefficient}")
         self.iterate_halo_finder()
-        if self.run_mock_comparion == True:
-            self.s_score()
-        elif self.optimse_on_mock == True:
-            self.s_score()
-        logging.info("Halo Finder run complete.")
+        logger.info("kelpie run complete: %d groups.", len(self.unique_groups))
+        return self
+
+    # ---- results -----------------------------------------------------------
+
+    def _require_run(self):
+        if not hasattr(self, "unique_groups"):
+            raise RuntimeError("The group finder has not been run yet; call run() first.")
+
+    @property
+    def galaxy_groups(self):
+        """Table of galaxy_id -> kelpie_group_id."""
+        self._require_run()
+        return Table({"galaxy_id": self.gal_ids, "kelpie_group_id": self.group_ids})
+
+    @property
+    def groups(self):
+        """Table of group properties, one row per group."""
+        self._require_run()
+        radius = find_halo_r(self.group_halo_masses, self.group_centres_z, self.omega_matter) / self.h
+        return Table(
+            {
+                "group_id": self.unique_groups,
+                "centre_galaxy_id": self.gal_ids[self.group_centre_galaxy_idx],
+                "centre_ra": self.group_centres_ra,
+                "centre_dec": self.group_centres_dec,
+                "centre_redshift": self.group_centres_z,
+                "halo_mass": self.group_halo_masses,
+                "radius": radius,
+                "stellar_mass": self.group_stellar_masses,
+                "multiplicity": self.group_sizes,
+            }
+        )
+
+    def save(self, galaxy_group_path, group_properties_path=None):
+        """Write the results to parquet files."""
+        galaxy_group_path = Path(galaxy_group_path).with_suffix(".parquet")
+        if group_properties_path is None:
+            group_properties_path = galaxy_group_path.with_name(
+                f"{galaxy_group_path.stem}_properties.parquet"
+            )
+        group_properties_path = Path(group_properties_path).with_suffix(".parquet")
+        for p in (galaxy_group_path, group_properties_path):
+            p.parent.mkdir(parents=True, exist_ok=True)
+
+        logger.info("Saving galaxy groups to %s", galaxy_group_path)
+        self.galaxy_groups.write(galaxy_group_path, format="parquet", overwrite=True)
+        logger.info("Saving group properties to %s", group_properties_path)
+        self.groups.write(group_properties_path, format="parquet", overwrite=True)
+        return galaxy_group_path, group_properties_path
 
 
+# ------------------------
+# User-facing catalogue
+# ------------------------
+class RedshiftCatalog(RunKelpie):
+    """
+    A redshift survey catalogue to run the kelpie group finder on.
 
-    def run_cached_cat_hmf_comoving_KDE(self):
-        self.initial_group_central_satellite_assignment()
-        self.update_group_luminosity_and_centres()
-        self.update_group_halo_masses()
-        logging.info(f"Tunable parameters for this run:")
-        logging.info(f"alpha threshold: {self.alpha_threshold}")
-        logging.info(f"beta threshold: {self.beta_threshold}")
-        logging.info(f"Completeness coefficient: {self.completeness_coefficient}")
-        self.iterate_halo_finder()
-        if self.run_mock_comparion == True:
-            self.s_score()
-        elif self.optimse_on_mock == True:
-            self.s_score()
-        logging.info("Halo Finder run complete.")
+    Parameters
+    ----------
+    ra, dec : array-like
+        Positions in degrees.
+    redshift : array-like
+        Observed redshifts.
+    stellar_mass : array-like
+        Stellar masses in Msun/h (linear unless ``stellar_mass_is_log``).
+    completeness : array-like, optional
+        Local spectroscopic completeness per galaxy (defaults to 1).
+    galaxy_ids : array-like, optional
+        Integer galaxy ids (defaults to 0..N-1).
+    mock_group_ids : array-like, optional
+        True group ids for mock catalogues, used by :meth:`s_score`.
+    stellar_mass_is_log : bool
+        Set True if ``stellar_mass`` is given as log10(M*).
+    """
 
-
-class RedshiftCatalog(RunHaloFinder):
-    def __init__(self, redshift, ra, dec, completeness, stellar_mass):
+    def __init__(
+        self,
+        ra,
+        dec,
+        redshift,
+        stellar_mass,
+        completeness=None,
+        galaxy_ids=None,
+        mock_group_ids=None,
+        stellar_mass_is_log=False,
+    ):
         super().__init__()
-        self.redshift = redshift
-        self.ra = ra
-        self.dec = dec
-        self.completeness = completeness
-        self.stellar_mass = stellar_mass
+        self.ra = np.ascontiguousarray(ra, dtype="float64")
+        self.dec = np.ascontiguousarray(dec, dtype="float64")
+        self.zobs = np.ascontiguousarray(redshift, dtype="float64")
+        stellar_mass = np.ascontiguousarray(stellar_mass, dtype="float64")
+        self.stellar_mass = 10.0**stellar_mass if stellar_mass_is_log else stellar_mass
+        n = len(self.ra)
 
+        self.completeness = (
+            np.ones(n, dtype="float64")
+            if completeness is None
+            else np.ascontiguousarray(completeness, dtype="float64")
+        )
+        self.gal_ids = (
+            np.arange(n, dtype="int64")
+            if galaxy_ids is None
+            else np.ascontiguousarray(galaxy_ids, dtype="int64")
+        )
+
+        for name in ("dec", "zobs", "stellar_mass", "completeness", "gal_ids"):
+            if len(getattr(self, name)) != n:
+                raise ValueError(f"All input arrays must have the same length ({name} differs from ra).")
+        if n == 0:
+            raise ValueError("Catalogue is empty.")
+        if np.any(self.stellar_mass <= 0) or not np.all(np.isfinite(self.stellar_mass)):
+            raise ValueError("stellar_mass must be finite and positive (linear units, or set stellar_mass_is_log=True).")
+        if np.any(self.completeness <= 0):
+            raise ValueError("completeness must be > 0.")
+
+        if mock_group_ids is not None:
+            self.set_mock_ids(mock_group_ids)
+
+    @property
+    def redshift(self):
+        return self.zobs
+
+    def __len__(self):
+        return len(self.gal_ids)
+
+    def __repr__(self):
+        return f"RedshiftCatalog(n_galaxies={len(self)})"
+
+    # ---- alternative constructors ------------------------------------------
+
+    @classmethod
+    def from_table(cls, table, column_names, stellar_mass_is_log=False):
+        """
+        Build from an astropy Table (or anything with column access, e.g. a
+        pandas DataFrame). ``column_names`` maps kelpie fields to columns:
+        ra, dec, redshift, stellar_mass (required); galaxy_id, completeness,
+        group_id (optional, may be None).
+        """
+        def col(key, required=True):
+            name = column_names.get(key)
+            if name is None:
+                if required:
+                    raise KeyError(f"column_names must specify '{key}'.")
+                return None
+            try:
+                return np.asarray(table[name])
+            except KeyError:
+                available = getattr(table, "colnames", None) or list(table.columns)
+                raise KeyError(f"Column '{name}' (for '{key}') not in catalogue. Available: {available}")
+
+        return cls(
+            ra=col("ra"),
+            dec=col("dec"),
+            redshift=col("redshift"),
+            stellar_mass=col("stellar_mass"),
+            completeness=col("completeness", required=False),
+            galaxy_ids=col("galaxy_id", required=False),
+            mock_group_ids=col("group_id", required=False),
+            stellar_mass_is_log=stellar_mass_is_log,
+        )
+
+    @classmethod
+    def from_file(cls, path, column_names, stellar_mass_is_log=False, **read_kwargs):
+        """Read any file astropy's ``Table.read`` understands (parquet, FITS, csv...)."""
+        logger.info("Loading catalogue from %s", path)
+        table = Table.read(path, **read_kwargs)
+        return cls.from_table(table, column_names, stellar_mass_is_log=stellar_mass_is_log)
+
+    @classmethod
+    def from_config(cls, config):
+        """
+        Build a fully configured catalogue from a YAML config (path, ConfigReader
+        or dict). Loads the galaxy catalogue and applies every parameter; does
+        not run the finder.
+        """
+        reader = _as_config_reader(config)
+        finder_options = reader.get_finder_options()
+        cat = cls.from_file(
+            reader.get_file_locations()["galaxy_catalog_path"],
+            reader.get_column_names(),
+            stellar_mass_is_log=finder_options.get("stellar_mass_is_log", False),
+        )
+        cat.apply_config(reader)
+        return cat
+
+    def apply_config(self, config):
+        """Apply parameters from a config (path, ConfigReader or dict) to this catalogue."""
+        reader = _as_config_reader(config)
+        cosmo = reader.get_cosmology()
+        self.set_cosmology(cosmo["h"], cosmo["omega_matter"])
+
+        finder = reader.get_finder_options()
+        self.set_max_iterations(finder.get("max_iterations", self.max_iterations))
+        self.set_centre_definition(finder.get("centre_definition", self.centre_definition))
+
+        thr = reader.get_threshold_model_params()
+        self.set_free_parameters(
+            alpha=thr.get("alpha_threshold"),
+            beta=thr.get("beta_threshold"),
+            completeness_coefficient=thr.get("completeness_coefficient"),
+        )
+
+        shmr = reader.get_shmr_params()
+        self.set_shmr(
+            method=shmr.get("method", "Li"),
+            constant_ratio=shmr.get("custom_constant_mass_to_mass_ratio"),
+        )
+
+        mock = reader.get_mock_comparison_options()
+        if "group_n_threshold" in mock:
+            self.set_bijective_matching_multiplicity_threshold(mock["group_n_threshold"])
+        return self
+
+
+def _as_config_reader(config):
+    if isinstance(config, ConfigReader):
+        if config.config is None:
+            config.load_config()
+        return config
+    if isinstance(config, dict):
+        return ConfigReader.from_dict(config)
+    reader = ConfigReader(config)
+    reader.load_config()
+    return reader
+
+
+def run_from_config(config):
+    """
+    Run kelpie end-to-end as described by a YAML config file (or ConfigReader/dict):
+    load the catalogue, optionally optimise alpha/beta on the mock, run the
+    finder, save outputs and, if requested, compute the S-score against the
+    catalogue's group_id column.
+
+    Returns the :class:`RedshiftCatalog` so results can be inspected; after an
+    optimisation the summary is in ``cat.optimisation``.
+    """
+    reader = _as_config_reader(config)
+    run_options = reader.get_run_options()
+    cat = RedshiftCatalog.from_config(reader)
+
+    optimise = run_options.get("optimise_on_mock", run_options.get("optimse_on_mock", False))
+    wants_score = run_options.get("run_mock_comparison") or optimise
+    if wants_score and cat.id_group_sky is None:
+        raise ValueError("Mock comparison requires column_names.group_id to point at a group id column.")
+
+    if optimise:
+        mock = reader.get_mock_comparison_options()
+        kwargs = {}
+        if "optimiser_initial_step" in mock:
+            kwargs["initial_step"] = mock["optimiser_initial_step"]
+        if "optimiser_max_evaluations" in mock:
+            kwargs["max_evaluations"] = mock["optimiser_max_evaluations"]
+        cat.optimisation = cat.optimise_on_mock(**kwargs)
+        print(
+            f"Optimised on mock: alpha={cat.optimisation['alpha']} "
+            f"beta={cat.optimisation['beta']} S-score={cat.optimisation['s_score']:.4f} "
+            f"({cat.optimisation['n_runs']} runs)"
+        )
+    elif run_options.get("run_group_finder", True):
+        cat.run()
+    else:
+        logger.info("run_options.run_group_finder is False; nothing to do.")
+        return cat
+
+    files = reader.get_file_locations()
+    cat.save(files["galaxy_group_path"], files.get("group_properties_path"))
+
+    if wants_score:
+        cat.s_score()
+    return cat

@@ -1,9 +1,10 @@
 import numpy as np
 from numba import njit, prange
-from cosmology import find_Om, find_rho_crit
+from .cosmology import find_Om, find_rho_crit
 from colossus.cosmology import cosmology
 from colossus.halo import concentration
 import warnings
+import logging
 
 
 @njit
@@ -217,7 +218,7 @@ def build_lookup_grids(
 
     # ── cosmology ────────────────────────────────────────────────────────────
     if cosmo is None:
-        cosmo_dic = {'flat': True, 'H0': h*100, 'Om0': omega_matter, 'Ob0': 0.02226 / (0.6751**2), 'sigma8': 0.8150, 'ns': 0.9653}
+        cosmo_dic = {'flat': True, 'H0': h*100, 'Om0': omega_matter, 'Ob0': 0.02226 / (h**2), 'sigma8': 0.8150, 'ns': 0.9653}
 
         cosmo = cosmology.setCosmology('cosmo', **cosmo_dic)
 
@@ -234,7 +235,7 @@ def build_lookup_grids(
     delta_bar_dm_grid = np.zeros((n_z, n_mass))
     sigma_jeans_grid = np.zeros((n_z, n_mass))
 
-    print("Building lookup grids...")
+    logging.info("Building lookup grids...")
     with warnings.catch_warnings():
         if not conc_range_warning:
             warnings.simplefilter("ignore")
@@ -242,7 +243,7 @@ def build_lookup_grids(
         for j in range(n_z):
             z = z_grid[j]
             if j % 10 == 0:
-                print(f"  z = {z:.3f}  ({j + 1}/{n_z})")
+                logging.debug(f"  z = {z:.3f}  ({j + 1}/{n_z})")
 
             c_dm_row = concentration.concentration(
                 M_lin, conc_mdef, z,
@@ -259,11 +260,10 @@ def build_lookup_grids(
                 rs_dm_grid[j, i] = r200m / c_dm
                 delta_bar_dm_grid[j, i] = find_delta_bar(c_dm)
                 sigma_jeans_grid[j, i] = find_sigma_sqr_jeans(
-                    logM, z, omega_matter, c_dm, r200m,
+                    logM, c_dm, r200m,
                     n_steps=jeans_n_steps,
                 )
 
-    print("Done.")
     return (
         logM_grid, z_grid, rs_dm_grid,
         delta_bar_dm_grid, sigma_jeans_grid,

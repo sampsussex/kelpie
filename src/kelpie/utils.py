@@ -15,8 +15,15 @@ class ConfigReader:
         Args:
             config_path (str): Path to the YAML configuration file
         """
-        self.config_path = Path(config_path)
+        self.config_path = Path(config_path) if config_path is not None else None
         self.config = None
+
+    @classmethod
+    def from_dict(cls, config: Dict[str, Any]) -> "ConfigReader":
+        """Create a ConfigReader from an already-parsed configuration dict."""
+        reader = cls(None)
+        reader.config = config
+        return reader
 
     def load_config(self) -> Dict[str, Any]:
         """
@@ -40,7 +47,7 @@ class ConfigReader:
 
     def get_run_options(self) -> Dict[str, bool]:
         """Get all run options."""
-        return self.config["run_options"]
+        return self.config.get("run_options") or {}
 
     def get_cosmology(self) -> Dict[str, float]:
         """Get HMF (Halo Mass Function) options."""
@@ -57,27 +64,25 @@ class ConfigReader:
     def get_setup_options(self) -> Dict[str, Any]:
         """Get general finder setup options (legacy alias for finder_options)."""
         if "finder_options" in self.config:
-            return self.config["finder_options"]
-        return self.config["setup_options"]
+            return self.config["finder_options"] or {}
+        return self.config.get("setup_options") or {}
 
     def get_finder_options(self) -> Dict[str, Any]:
         """Get general finder setup options."""
         return self.get_setup_options()
     
 
-    def get_shmr_params(self) -> Dict[str, float]:
+    def get_threshold_model_params(self) -> Dict[str, float]:
+        """Get the free parameters of the membership threshold model."""
+        return self.config.get("threshold_model_params") or {}
+
+    def get_shmr_params(self) -> Dict[str, Any]:
         """Get SHMR relation parameters."""
-        if "shmr_params" in self.config:
-            return self.config["shmr_params"]
-        setup = self.get_setup_options()
-        return {
-            "shmr_slope": setup["shmr_slope"],
-            "shmr_intercept": setup["shmr_intercept"],
-        }
+        return self.config.get("shmr_params") or {}
 
     def get_mock_comparison_options(self) -> Dict[str, Any]:
         """Get bijective matching options."""
-        return self.config["mock_comparison_options"]
+        return self.config.get("mock_comparison_options") or {}
 
     def should_run_module(self, module_name: str) -> bool:
         """
@@ -90,7 +95,7 @@ class ConfigReader:
             bool: True if the module should be run
         """
         run_key = f"run_{module_name}"
-        return self.config["run_options"].get(run_key, False)
+        return self.get_run_options().get(run_key, False)
 
     def validate_config(self) -> bool:
         raise NotImplementedError("Configuration validation not implemented yet.")

@@ -205,6 +205,9 @@ def build_lookup_grids(
     conc_mdef="200m",
     cosmo=None,
     conc_range_warning=False,
+    omega_baryon=None,
+    sigma8=0.8150,
+    ns=0.9653,
 ):
     """
     Build all lookup grids for the group finder.
@@ -213,16 +216,19 @@ def build_lookup_grids(
     closed form, so there is no inner integral. This also makes the grid
     build substantially faster.
 
-    (Docstring otherwise as before.)
+    The concentration-mass relation needs a full colossus cosmology. It is
+    built from ``h`` and ``omega_matter`` plus ``omega_baryon`` (default
+    0.02226 / h**2), ``sigma8`` and ``ns`` (Planck-like defaults). Passing a
+    ``cosmo`` dict of colossus parameters overrides all of these.
     """
 
     # ── cosmology ────────────────────────────────────────────────────────────
     if cosmo is None:
-        cosmo_dic = {'flat': True, 'H0': h*100, 'Om0': omega_matter, 'Ob0': 0.02226 / (h**2), 'sigma8': 0.8150, 'ns': 0.9653}
-
+        if omega_baryon is None:
+            omega_baryon = 0.02226 / h**2
+        cosmo_dic = {'flat': True, 'H0': h * 100, 'Om0': omega_matter,
+                     'Ob0': omega_baryon, 'sigma8': sigma8, 'ns': ns}
         cosmo = cosmology.setCosmology('cosmo', **cosmo_dic)
-
-        #cosmo = cosmology.setCosmology('planck15')
     else:
         cosmo = cosmology.setCosmology('cosmo', **cosmo)
 

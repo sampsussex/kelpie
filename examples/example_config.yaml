@@ -6,6 +6,10 @@ run_options:
 cosmology:
   h: 0.6751
   omega_matter: 0.3121
+  # Optional, only used for halo concentrations (defaults shown):
+  # omega_baryon: 0.0488   # default 0.02226 / h**2
+  # sigma8: 0.8150
+  # ns: 0.9653
 
 column_names:
   galaxy_id: "uberID"

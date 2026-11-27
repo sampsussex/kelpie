@@ -35,7 +35,7 @@ cat = RedshiftCatalog(ra, dec, redshift, stellar_mass, completeness=completeness
 # or: RedshiftCatalog.from_file("cat.parquet", {"ra": "RAcen", "dec": "Deccen",
 #                                              "redshift": "Z", "stellar_mass": "stellar_mass"})
 
-cat.set_cosmology(h=0.6751, omega_matter=0.3121)
+cat.set_cosmology(h=0.6751, omega_matter=0.3121)  # optional: omega_baryon=, sigma8=, ns=
 cat.set_free_parameters(alpha=6.0, beta=2.3, completeness_coefficient=0.33)
 cat.set_shmr("Li")                       # or set_shmr("custom_constant", constant_ratio=100)
 cat.set_centre_definition("iter_centre") # or "bcg"
@@ -64,6 +64,11 @@ best["alpha"], best["beta"], best["s_score"]   # mock is left run at the best va
 
 From a config, set `run_options.optimise_on_mock: True` (needs `column_names.group_id`);
 the outputs are written using the optimised parameters.
+
+The halo concentration-mass relation (colossus) needs a full cosmology. Beyond `h` and
+`omega_matter` you can optionally pass `omega_baryon` (default 0.02226 / h²), `sigma8`
+(default 0.8150) and `ns` (default 0.9653) to `set_cosmology`, or the same keys under
+`cosmology:` in a config.
 
 Stellar masses are linear Msun/h by default; pass `stellar_mass_is_log=True` for log10 input.
 

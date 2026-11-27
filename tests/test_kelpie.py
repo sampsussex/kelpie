@@ -257,3 +257,59 @@ def test_cli(tmp_path, capsys):
     from kelpie.__main__ import main
     assert main(["-q", str(path)]) == 0
     assert "S-score" in capsys.readouterr().out
+
+
+# ---- concentration cosmology -----------------------------------------------
+
+def test_concentration_cosmology_defaults(mock):
+    cat = RedshiftCatalog(mock["ra"], mock["dec"], mock["z"], mock["stellar_mass"])
+    cc = cat.concentration_cosmology
+    assert cc["sigma8"] == 0.8150 and cc["ns"] == 0.9653
+    assert cc["omega_baryon"] == pytest.approx(0.02226 / 0.6751**2)
+    # derived baryon density follows h unless set explicitly
+    cat.set_cosmology(0.7, 0.3)
+    assert cat.concentration_cosmology["omega_baryon"] == pytest.approx(0.02226 / 0.7**2)
+
+
+def test_set_cosmology_extra_params_optional_and_sticky(mock):
+    cat = RedshiftCatalog(mock["ra"], mock["dec"], mock["z"], mock["stellar_mass"])
+    cat.set_cosmology(0.7, 0.3, omega_baryon=0.045, sigma8=0.8, ns=0.96)
+    cat.set_cosmology(0.7, 0.3)                       # not required; keeps the earlier values
+    assert (cat.omega_baryon, cat.sigma8, cat.ns) == (0.045, 0.8, 0.96)
+    cat.set_cosmology(0.7, 0.3, sigma8=0.75)
+    assert (cat.omega_baryon, cat.sigma8, cat.ns) == (0.045, 0.75, 0.96)
+    with pytest.raises(ValueError):
+        cat.set_cosmology(0.7, 0.3, omega_baryon=0.4)  # more baryons than matter
+    with pytest.raises(ValueError):
+        cat.set_cosmology(0.7, 0.3, sigma8=0.0)
+
+
+def test_extra_params_reach_colossus_and_only_rebuild_grids():
+    from colossus.cosmology import cosmology as colossus_cosmology
+    m = make_mock(n_groups=5, n_field=100, seed=8)
+    cat = RedshiftCatalog(m["ra"], m["dec"], m["z"], m["stellar_mass"]).run()
+    c = colossus_cosmology.getCurrent()
+    assert (c.sigma8, c.ns) == (0.8150, 0.9653)
+    assert c.Ob0 == pytest.approx(0.02226 / 0.6751**2)
+
+    tree, grids = cat._precomputed["kde_tree"], cat._precomputed["lookup_grids"]
+    cat.set_cosmology(cat.h, cat.omega_matter, sigma8=0.7, ns=0.95, omega_baryon=0.05)
+    assert "lookup_grids" not in cat._precomputed
+    assert cat._precomputed["kde_tree"] is tree       # distances/tree unaffected
+    cat.run()
+    c = colossus_cosmology.getCurrent()
+    assert (c.sigma8, c.ns, c.Ob0) == (0.7, 0.95, 0.05)
+    # lower sigma8 -> different concentrations -> different scale radii
+    assert not np.allclose(cat._precomputed["lookup_grids"][2], grids[2])
+
+    cat.set_cosmology(cat.h, cat.omega_matter)        # nothing changed -> cache kept
+    assert "lookup_grids" in cat._precomputed
+
+
+def test_config_extra_cosmology_keys(mock):
+    cfg = {"cosmology": {"h": 0.7, "omega_matter": 0.3, "sigma8": 0.78, "ns": 0.97, "omega_baryon": 0.046}}
+    cat = RedshiftCatalog(mock["ra"], mock["dec"], mock["z"], mock["stellar_mass"]).apply_config(cfg)
+    assert (cat.sigma8, cat.ns, cat.omega_baryon) == (0.78, 0.97, 0.046)
+    cat2 = RedshiftCatalog(mock["ra"], mock["dec"], mock["z"], mock["stellar_mass"])
+    cat2.apply_config({"cosmology": {"h": 0.7, "omega_matter": 0.3}})   # optional keys absent
+    assert (cat2.sigma8, cat2.ns, cat2.omega_baryon) == (0.8150, 0.9653, None)

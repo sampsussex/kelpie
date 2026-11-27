@@ -77,6 +77,10 @@ class Kelpie:
         # Defaults (match examples/example_config.yaml)
         self.h = 0.6751
         self.omega_matter = 0.3121
+        # Only used by the concentration-mass relation; None -> 0.02226 / h**2
+        self.omega_baryon = None
+        self.sigma8 = 0.8150
+        self.ns = 0.9653
         self.max_iterations = 10
         self.set_centre_definition("iter_centre")
         self.alpha_threshold = 6.0
@@ -94,15 +98,54 @@ class Kelpie:
 
     # ---- parameter setters -------------------------------------------------
 
-    def set_cosmology(self, h, omega_matter):
-        """Set flat-LCDM cosmology. Invalidates cached distances/grids."""
+    def set_cosmology(self, h, omega_matter, omega_baryon=None, sigma8=None, ns=None):
+        """
+        Set the flat-LCDM cosmology.
+
+        ``h`` and ``omega_matter`` are used everywhere. ``omega_baryon``,
+        ``sigma8`` and ``ns`` are only needed by the halo concentration-mass
+        relation (via colossus) when building the lookup grids; they are
+        optional and any left as None keep their current value. Defaults:
+        omega_baryon = 0.02226 / h**2, sigma8 = 0.8150, ns = 0.9653.
+
+        Changing h or omega_matter invalidates all cached distances and grids;
+        changing only the other three invalidates just the lookup grids.
+        """
+        h, omega_matter = float(h), float(omega_matter)
+        new_extra = {
+            "omega_baryon": self.omega_baryon if omega_baryon is None else float(omega_baryon),
+            "sigma8": self.sigma8 if sigma8 is None else float(sigma8),
+            "ns": self.ns if ns is None else float(ns),
+        }
+        ob = new_extra["omega_baryon"]
+        if ob is not None and not 0.0 < ob < omega_matter:
+            raise ValueError("omega_baryon must be between 0 and omega_matter.")
+        if new_extra["sigma8"] <= 0:
+            raise ValueError("sigma8 must be positive.")
+
         if (h, omega_matter) != (self.h, self.omega_matter):
             self._precomputed = {
                 k: v for k, v in self._precomputed.items() if k == "smf_correction"
             }
-        self.h = float(h)
-        self.omega_matter = float(omega_matter)
+        elif new_extra != {k: getattr(self, k) for k in new_extra}:
+            self._precomputed.pop("lookup_grids", None)
+
+        self.h = h
+        self.omega_matter = omega_matter
+        for k, v in new_extra.items():
+            setattr(self, k, v)
         return self
+
+    @property
+    def concentration_cosmology(self):
+        """The full cosmology used for the concentration-mass relation."""
+        return {
+            "h": self.h,
+            "omega_matter": self.omega_matter,
+            "omega_baryon": self.omega_baryon if self.omega_baryon is not None else 0.02226 / self.h**2,
+            "sigma8": self.sigma8,
+            "ns": self.ns,
+        }
 
     def set_free_parameters(self, alpha=None, beta=None, completeness_coefficient=None):
         """Set the tunable threshold-model parameters (None leaves a value unchanged)."""
@@ -200,6 +243,9 @@ class Kelpie:
             self._precomputed["lookup_grids"] = build_lookup_grids(
                 h=self.h,
                 omega_matter=self.omega_matter,
+                omega_baryon=self.omega_baryon,
+                sigma8=self.sigma8,
+                ns=self.ns,
                 z_range=(self.zobs.min(), self.zobs.max()),
             )
         (
@@ -665,7 +711,13 @@ class RedshiftCatalog(RunKelpie):
         """Apply parameters from a config (path, ConfigReader or dict) to this catalogue."""
         reader = _as_config_reader(config)
         cosmo = reader.get_cosmology()
-        self.set_cosmology(cosmo["h"], cosmo["omega_matter"])
+        self.set_cosmology(
+            cosmo["h"],
+            cosmo["omega_matter"],
+            omega_baryon=cosmo.get("omega_baryon"),
+            sigma8=cosmo.get("sigma8"),
+            ns=cosmo.get("ns"),
+        )
 
         finder = reader.get_finder_options()
         self.set_max_iterations(finder.get("max_iterations", self.max_iterations))

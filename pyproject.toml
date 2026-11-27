@@ -20,8 +20,14 @@ dependencies = [
     "pyarrow",
 ]
 
+[project.optional-dependencies]
+test = ["pytest", "scipy"]
+
 [project.scripts]
 kelpie = "kelpie.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

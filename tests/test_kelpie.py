@@ -1,0 +1,259 @@
+"""RedshiftCatalog / Kelpie API, config mode and optimiser."""
+import numpy as np
+import pytest
+import yaml
+from astropy.table import Table
+
+import kelpie
+from kelpie import ConfigReader, Kelpie, RedshiftCatalog, RunKelpie, run_from_config
+from kelpie.kelpie import _round_sf
+
+from conftest import H, OMEGA_M, make_mock
+
+
+# ---- construction and validation ------------------------------------------
+
+def test_class_hierarchy():
+    assert issubclass(RedshiftCatalog, RunKelpie)
+    assert issubclass(RunKelpie, Kelpie)
+
+
+def test_defaults_and_shapes(mock):
+    cat = RedshiftCatalog(mock["ra"], mock["dec"], mock["z"], mock["stellar_mass"])
+    assert len(cat) == len(mock["ra"])
+    np.testing.assert_array_equal(cat.gal_ids, np.arange(len(cat)))
+    np.testing.assert_array_equal(cat.completeness, 1.0)
+    np.testing.assert_array_equal(cat.redshift, mock["z"])
+    assert cat.id_group_sky is None
+
+
+def test_log_stellar_mass_is_converted(mock):
+    cat = RedshiftCatalog(mock["ra"], mock["dec"], mock["z"], np.log10(mock["stellar_mass"]),
+                          stellar_mass_is_log=True)
+    np.testing.assert_allclose(cat.stellar_mass, mock["stellar_mass"], rtol=1e-12)
+
+
+@pytest.mark.parametrize("bad", [
+    dict(dec=[0.0]),                       # length mismatch
+    dict(stellar_mass=[1e10, -1.0, 1e10]),  # non-positive mass
+    dict(stellar_mass=[1e10, np.nan, 1e10]),
+    dict(completeness=[1.0, 0.0, 1.0]),
+])
+def test_invalid_input_raises(bad):
+    kw = dict(ra=[1.0, 2.0, 3.0], dec=[0.0, 0.0, 0.0], redshift=[0.1, 0.1, 0.1],
+              stellar_mass=[1e10, 1e10, 1e10])
+    kw.update(bad)
+    with pytest.raises(ValueError):
+        RedshiftCatalog(**kw)
+
+
+def test_empty_catalogue_raises():
+    with pytest.raises(ValueError):
+        RedshiftCatalog([], [], [], [])
+
+
+def test_setters_chain_and_validate(mock):
+    cat = RedshiftCatalog(mock["ra"], mock["dec"], mock["z"], mock["stellar_mass"])
+    assert cat.set_free_parameters(alpha=5, beta=2, completeness_coefficient=0.1) is cat
+    assert (cat.alpha_threshold, cat.beta_threshold, cat.completeness_coefficient) == (5, 2, 0.1)
+    cat.set_free_parameters(alpha=4)                     # others unchanged
+    assert (cat.alpha_threshold, cat.beta_threshold) == (4, 2)
+    assert cat.set_centre_definition("BCG").centre_definition_code == 0
+    with pytest.raises(ValueError):
+        cat.set_centre_definition("centroid")
+    with pytest.raises(ValueError):
+        cat.set_shmr("custom_linear")
+    with pytest.raises(ValueError):
+        cat.set_shmr("custom_constant")                  # missing ratio
+    assert cat.set_shmr("custom_constant", constant_ratio=50).shmr_method == "custom_constant"
+    with pytest.raises(ValueError):
+        cat.set_mock_ids([1, 2, 3])
+
+
+def test_results_before_run_raise(mock):
+    cat = RedshiftCatalog(mock["ra"], mock["dec"], mock["z"], mock["stellar_mass"])
+    with pytest.raises(RuntimeError):
+        cat.groups
+    with pytest.raises(ValueError):
+        cat.s_score()                                     # no mock ids
+
+
+def test_from_table_column_mapping(mock):
+    t = Table({"RA": mock["ra"], "DEC": mock["dec"], "Z": mock["z"], "SM": mock["stellar_mass"],
+               "ID": np.arange(len(mock["ra"])) + 100, "GID": mock["group_id"]})
+    cols = {"ra": "RA", "dec": "DEC", "redshift": "Z", "stellar_mass": "SM",
+            "galaxy_id": "ID", "group_id": "GID", "completeness": None}
+    cat = RedshiftCatalog.from_table(t, cols)
+    np.testing.assert_array_equal(cat.gal_ids, t["ID"])
+    np.testing.assert_array_equal(cat.id_group_sky, mock["group_id"])
+    with pytest.raises(KeyError, match="NOPE"):
+        RedshiftCatalog.from_table(t, {**cols, "ra": "NOPE"})
+
+
+def test_round_sf():
+    assert _round_sf(6.234) == 6.2
+    assert _round_sf(2.349) == 2.3
+    assert _round_sf(9.96) == 10.0
+    assert _round_sf(1.04) == 1.0
+    assert _round_sf(0.0) == 0.0
+
+
+# ---- running ---------------------------------------------------------------
+
+def test_run_recovers_mock_groups(run_catalog, mock):
+    groups, members = run_catalog.groups, run_catalog.galaxy_groups
+    assert len(members) == len(mock["ra"])
+    assert members["kelpie_group_id"].min() >= 0
+    # every galaxy is in exactly one group, and multiplicities add up
+    assert groups["multiplicity"].sum() == len(mock["ra"])
+    assert set(members["kelpie_group_id"]) == set(groups["group_id"])
+    assert np.all(groups["radius"] > 0)
+    assert np.all(np.isfinite(groups["halo_mass"]))
+    # most of the 30 injected groups come back with >= 3 members
+    assert (groups["multiplicity"] >= 3).sum() >= 20
+    assert run_catalog.s_score() > 0.2
+
+
+def test_group_centre_is_a_member(run_catalog):
+    g = run_catalog.groups
+    m = run_catalog.galaxy_groups
+    gid_of = dict(zip(m["galaxy_id"], m["kelpie_group_id"]))
+    assert all(gid_of[c] == gid for c, gid in zip(g["centre_galaxy_id"], g["group_id"]))
+
+
+def test_run_is_deterministic(mock, run_catalog):
+    cat = RedshiftCatalog(mock["ra"], mock["dec"], mock["z"], mock["stellar_mass"],
+                          completeness=mock["completeness"])
+    cat.set_cosmology(H, OMEGA_M).run()
+    np.testing.assert_array_equal(cat.group_ids, run_catalog.group_ids)
+    # and running again on the same object gives the same answer
+    np.testing.assert_array_equal(cat.run().group_ids, run_catalog.group_ids)
+
+
+def test_precomputations_cached_and_invalidated():
+    m = make_mock(n_groups=5, n_field=100, seed=3)
+    cat = RedshiftCatalog(m["ra"], m["dec"], m["z"], m["stellar_mass"]).run()
+    tree = cat._precomputed["kde_tree"]
+    cat.set_free_parameters(alpha=3.0).run()
+    assert cat._precomputed["kde_tree"] is tree             # reused
+    cat.set_cosmology(0.7, 0.3)
+    assert "kde_tree" not in cat._precomputed               # invalidated
+    assert "smf_correction" in cat._precomputed             # cosmology-independent, kept
+    cat.run()
+    assert cat._precomputed["kde_tree"] is not tree
+
+
+def test_shmr_and_centre_options_run():
+    m = make_mock(n_groups=5, n_field=100, seed=4)
+    cat = RedshiftCatalog(m["ra"], m["dec"], m["z"], m["stellar_mass"])
+    cat.run()
+    const = cat.set_shmr("custom_constant", constant_ratio=100).run().groups
+    np.testing.assert_allclose(const["halo_mass"], np.log10(const["stellar_mass"] * 100))
+    cat.set_centre_definition("bcg").run()
+
+
+def test_save_writes_parquet(run_catalog, tmp_path):
+    members_path, groups_path = run_catalog.save(tmp_path / "out" / "members")
+    assert members_path.name == "members.parquet"
+    assert groups_path.name == "members_properties.parquet"
+    assert len(Table.read(members_path)) == len(run_catalog)
+    assert len(Table.read(groups_path)) == len(run_catalog.groups)
+
+
+# ---- optimiser -------------------------------------------------------------
+
+def test_optimise_on_mock_improves_score():
+    m = make_mock(n_groups=15, n_field=300, seed=5)
+    cat = RedshiftCatalog(m["ra"], m["dec"], m["z"], m["stellar_mass"], mock_group_ids=m["group_id"])
+    start = cat.run().s_score()
+    best = cat.optimise_on_mock(max_evaluations=40)
+    assert best["s_score"] >= start
+    assert best["n_runs"] <= 40
+    for a, b, _ in best["history"]:
+        assert 1.0 <= a <= 10.0 and 1.0 <= b <= 10.0
+        assert a == _round_sf(a) and b == _round_sf(b)
+    # catalogue left at the best parameters
+    assert (cat.alpha_threshold, cat.beta_threshold) == (best["alpha"], best["beta"])
+    assert cat.s_tot == pytest.approx(best["s_score"])
+
+
+def test_optimise_on_mock_needs_mock_ids():
+    m = make_mock(n_groups=3, n_field=20, seed=6)
+    cat = RedshiftCatalog(m["ra"], m["dec"], m["z"], m["stellar_mass"])
+    with pytest.raises(ValueError):
+        cat.optimise_on_mock()
+
+
+# ---- config mode -----------------------------------------------------------
+
+def _write_config(tmp_path, mock, **run_options):
+    t = Table({"uberID": np.arange(len(mock["ra"])) + 1000, "RAcen": mock["ra"], "Deccen": mock["dec"],
+               "Z": mock["z"], "stellar_mass": mock["stellar_mass"],
+               "completeness": mock["completeness"], "id_fof": mock["group_id"]})
+    cat_path = tmp_path / "cat.parquet"
+    t.write(cat_path)
+    with open(_example_config()) as f:
+        cfg = yaml.safe_load(f)
+    cfg["column_names"]["group_id"] = "id_fof"
+    cfg["file_locations"] = {"galaxy_catalog_path": str(cat_path),
+                             "galaxy_group_path": str(tmp_path / "members.parquet"),
+                             "group_properties_path": str(tmp_path / "groups.parquet")}
+    cfg["run_options"].update(run_options)
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path, cfg
+
+
+def _example_config():
+    from pathlib import Path
+    return Path(__file__).resolve().parents[1] / "examples" / "example_config.yaml"
+
+
+def test_example_config_parses():
+    reader = ConfigReader(_example_config())
+    reader.load_config()
+    assert reader.get_cosmology()["h"] == pytest.approx(0.6751)
+    assert reader.get_threshold_model_params()["alpha_threshold"] == 6.0
+    assert reader.get_shmr_params()["method"] == "Li"
+
+
+def test_config_reader_from_dict_defaults():
+    reader = ConfigReader.from_dict({"cosmology": {"h": 0.7, "omega_matter": 0.3}})
+    assert reader.get_run_options() == {}
+    assert reader.get_mock_comparison_options() == {}
+    assert reader.get_finder_options() == {}
+
+
+def test_run_from_config_matches_python_api(tmp_path, mock, run_catalog):
+    path, cfg = _write_config(tmp_path, mock, run_mock_comparison=True)
+    cat = run_from_config(path)
+    assert (tmp_path / "members.parquet").exists() and (tmp_path / "groups.parquet").exists()
+    np.testing.assert_array_equal(cat.gal_ids, np.arange(len(mock["ra"])) + 1000)
+    # same parameters as the example config -> same answer as the python API run
+    api = RedshiftCatalog(mock["ra"], mock["dec"], mock["z"], mock["stellar_mass"],
+                          completeness=mock["completeness"], mock_group_ids=mock["group_id"])
+    api.apply_config(cfg).run()
+    np.testing.assert_array_equal(cat.group_ids, api.group_ids)
+    assert cat.s_tot == pytest.approx(api.s_score())
+
+
+def test_run_from_config_dict_and_no_run(tmp_path, mock):
+    _, cfg = _write_config(tmp_path, mock, run_group_finder=False)
+    cat = run_from_config(cfg)
+    assert not hasattr(cat, "unique_groups")
+    assert not (tmp_path / "members.parquet").exists()
+
+
+def test_run_from_config_mock_comparison_needs_group_id(tmp_path, mock):
+    _, cfg = _write_config(tmp_path, mock, run_mock_comparison=True)
+    cfg["column_names"]["group_id"] = None
+    with pytest.raises(ValueError, match="group_id"):
+        run_from_config(cfg)
+
+
+def test_cli(tmp_path, capsys):
+    m = make_mock(n_groups=5, n_field=100, seed=7)
+    path, _ = _write_config(tmp_path, m, run_mock_comparison=True)
+    from kelpie.__main__ import main
+    assert main(["-q", str(path)]) == 0
+    assert "S-score" in capsys.readouterr().out

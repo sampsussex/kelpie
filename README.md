@@ -7,6 +7,9 @@ The kelpie galaxy groupfinder
 pip install -e .
 ```
 
+See [`examples/example_notebook.ipynb`](examples/example_notebook.ipynb) for a full walk-through
+on a random mock catalogue.
+
 ## Run from a config file
 
 Copy and edit [`examples/example_config.yaml`](examples/example_config.yaml), then:
@@ -63,3 +66,14 @@ From a config, set `run_options.optimise_on_mock: True` (needs `column_names.gro
 the outputs are written using the optimised parameters.
 
 Stellar masses are linear Msun/h by default; pass `stellar_mass_is_log=True` for log10 input.
+
+## Tests
+
+```bash
+pip install -e ".[test]"
+pytest
+```
+
+The cosmology and geometry helpers are checked against astropy, and the group finder is
+tested end to end on randomly generated mock catalogues. The first run takes a minute or
+so while numba compiles.

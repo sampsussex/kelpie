@@ -27,10 +27,11 @@ def test_defaults_and_shapes(mock):
     assert cat.id_group_sky is None
 
 
-def test_log_stellar_mass_is_converted(mock):
-    cat = RedshiftCatalog(mock["ra"], mock["dec"], mock["z"], np.log10(mock["stellar_mass"]),
-                          stellar_mass_is_log=True)
-    np.testing.assert_allclose(cat.stellar_mass, mock["stellar_mass"], rtol=1e-12)
+def test_log_stellar_mass_is_rejected(mock):
+    with pytest.raises(ValueError, match="linear"):
+        RedshiftCatalog(mock["ra"], mock["dec"], mock["z"], np.log10(mock["stellar_mass"]))
+    with pytest.raises(TypeError):
+        RedshiftCatalog(mock["ra"], mock["dec"], mock["z"], mock["stellar_mass"], stellar_mass_is_log=True)
 
 
 @pytest.mark.parametrize("bad", [

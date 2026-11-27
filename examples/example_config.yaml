@@ -16,7 +16,7 @@ column_names:
   ra: "RAcen"
   dec: "Deccen"
   redshift: "Z"
-  stellar_mass: "stellar_mass" # linear Msun/h; set finder_options.stellar_mass_is_log if log10
+  stellar_mass: "stellar_mass" # must be linear stellar mass in Msun/h (not log10)
   completeness: "completeness" # local galaxy incompleteness
   group_id: #"id_fof"  # true group ids, only needed for mock comparison
 
@@ -28,7 +28,6 @@ file_locations:
 finder_options:
   max_iterations: 10
   centre_definition: "iter_centre" # bcg, iter_centre
-  stellar_mass_is_log: False
 
 threshold_model_params:
   alpha_threshold: 6.0

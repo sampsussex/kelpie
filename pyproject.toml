@@ -1,14 +1,25 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kelpie"
-version = "0.1.0"
-description = "The kelpie galaxy group finder"
+name = "kelpie-groupfinder"
+dynamic = ["version"]
+description = "The kelpie galaxy group finder: an iterative halo-based group finder for redshift surveys"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Sam Philipsborn" }]
 requires-python = ">=3.10"
+keywords = ["astronomy", "galaxy groups", "group finder", "redshift survey", "halo"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Astronomy",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Operating System :: OS Independent",
+]
 dependencies = [
     "numpy",
     "numba",
@@ -21,10 +32,18 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest", "scipy"]
+test = ["pytest"]
+
+[project.urls]
+Homepage = "https://github.com/sampsussex/kelpie"
+Source = "https://github.com/sampsussex/kelpie"
+Issues = "https://github.com/sampsussex/kelpie/issues"
 
 [project.scripts]
 kelpie = "kelpie.__main__:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "kelpie.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]

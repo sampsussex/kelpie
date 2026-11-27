@@ -586,15 +586,14 @@ class RedshiftCatalog(RunKelpie):
     redshift : array-like
         Observed redshifts.
     stellar_mass : array-like
-        Stellar masses in Msun/h (linear unless ``stellar_mass_is_log``).
+        Stellar masses in linear units of Msun/h (not log10). Convert log
+        masses first with ``10**log_stellar_mass``.
     completeness : array-like, optional
         Local spectroscopic completeness per galaxy (defaults to 1).
     galaxy_ids : array-like, optional
         Integer galaxy ids (defaults to 0..N-1).
     mock_group_ids : array-like, optional
         True group ids for mock catalogues, used by :meth:`s_score`.
-    stellar_mass_is_log : bool
-        Set True if ``stellar_mass`` is given as log10(M*).
     """
 
     def __init__(
@@ -606,14 +605,12 @@ class RedshiftCatalog(RunKelpie):
         completeness=None,
         galaxy_ids=None,
         mock_group_ids=None,
-        stellar_mass_is_log=False,
     ):
         super().__init__()
         self.ra = np.ascontiguousarray(ra, dtype="float64")
         self.dec = np.ascontiguousarray(dec, dtype="float64")
         self.zobs = np.ascontiguousarray(redshift, dtype="float64")
-        stellar_mass = np.ascontiguousarray(stellar_mass, dtype="float64")
-        self.stellar_mass = 10.0**stellar_mass if stellar_mass_is_log else stellar_mass
+        self.stellar_mass = np.ascontiguousarray(stellar_mass, dtype="float64")
         n = len(self.ra)
 
         self.completeness = (
@@ -633,7 +630,12 @@ class RedshiftCatalog(RunKelpie):
         if n == 0:
             raise ValueError("Catalogue is empty.")
         if np.any(self.stellar_mass <= 0) or not np.all(np.isfinite(self.stellar_mass)):
-            raise ValueError("stellar_mass must be finite and positive (linear units, or set stellar_mass_is_log=True).")
+            raise ValueError("stellar_mass must be finite and positive, in linear units of Msun/h.")
+        if self.stellar_mass.max() < 100.0:
+            raise ValueError(
+                "stellar_mass looks like log10 values (all below 100 Msun/h). kelpie expects "
+                "linear stellar masses in Msun/h: pass 10**log_stellar_mass instead."
+            )
         if np.any(self.completeness <= 0):
             raise ValueError("completeness must be > 0.")
 
@@ -653,12 +655,13 @@ class RedshiftCatalog(RunKelpie):
     # ---- alternative constructors ------------------------------------------
 
     @classmethod
-    def from_table(cls, table, column_names, stellar_mass_is_log=False):
+    def from_table(cls, table, column_names):
         """
         Build from an astropy Table (or anything with column access, e.g. a
         pandas DataFrame). ``column_names`` maps kelpie fields to columns:
         ra, dec, redshift, stellar_mass (required); galaxy_id, completeness,
-        group_id (optional, may be None).
+        group_id (optional, may be None). The stellar_mass column must be in
+        linear units of Msun/h.
         """
         def col(key, required=True):
             name = column_names.get(key)
@@ -680,15 +683,14 @@ class RedshiftCatalog(RunKelpie):
             completeness=col("completeness", required=False),
             galaxy_ids=col("galaxy_id", required=False),
             mock_group_ids=col("group_id", required=False),
-            stellar_mass_is_log=stellar_mass_is_log,
         )
 
     @classmethod
-    def from_file(cls, path, column_names, stellar_mass_is_log=False, **read_kwargs):
+    def from_file(cls, path, column_names, **read_kwargs):
         """Read any file astropy's ``Table.read`` understands (parquet, FITS, csv...)."""
         logger.info("Loading catalogue from %s", path)
         table = Table.read(path, **read_kwargs)
-        return cls.from_table(table, column_names, stellar_mass_is_log=stellar_mass_is_log)
+        return cls.from_table(table, column_names)
 
     @classmethod
     def from_config(cls, config):
@@ -698,11 +700,9 @@ class RedshiftCatalog(RunKelpie):
         not run the finder.
         """
         reader = _as_config_reader(config)
-        finder_options = reader.get_finder_options()
         cat = cls.from_file(
             reader.get_file_locations()["galaxy_catalog_path"],
             reader.get_column_names(),
-            stellar_mass_is_log=finder_options.get("stellar_mass_is_log", False),
         )
         cat.apply_config(reader)
         return cat

@@ -4,8 +4,15 @@ The kelpie galaxy groupfinder
 ## Install
 
 ```bash
-pip install -e .
+pip install kelpie-groupfinder
 ```
+
+The package installs as `kelpie-groupfinder` but is imported as `kelpie`, and provides a
+`kelpie` command. For development, clone the repository and run `pip install -e .`.
+
+`numba-kdtree` is compiled from source on some platforms. If its build fails with missing
+C++ headers (e.g. `'cstdlib' file not found`), fix your compiler setup or install into a
+fresh conda environment.
 
 See [`examples/example_notebook.ipynb`](examples/example_notebook.ipynb) for a full walk-through
 on a random mock catalogue.
@@ -70,7 +77,8 @@ The halo concentration-mass relation (colossus) needs a full cosmology. Beyond `
 (default 0.8150) and `ns` (default 0.9653) to `set_cosmology`, or the same keys under
 `cosmology:` in a config.
 
-Stellar masses are linear Msun/h by default; pass `stellar_mass_is_log=True` for log10 input.
+Stellar masses must be given in linear units of Msun/h (not log10). If your catalogue has
+log masses, convert them first, e.g. `stellar_mass=10**cat["logmstar"]`.
 
 ## Tests
 

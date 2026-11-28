@@ -1,5 +1,5 @@
 import numpy as np
-from numba import njit
+from numba import njit, prange
 
 
 @njit
@@ -95,6 +95,16 @@ def get_all_comoving_distance(z_array, omega_matter):
 
     dms = np.zeros(len(z_array))
     for i in range(len(z_array)):
+        dms[i] = comoving_distance(z_array[i], omega_matter)
+    return dms
+
+
+@njit(parallel=True)
+def get_all_comoving_distance_parallel(z_array, omega_matter):
+    """Same as get_all_comoving_distance, computed in parallel over the array."""
+    n = len(z_array)
+    dms = np.zeros(n)
+    for i in prange(n):
         dms[i] = comoving_distance(z_array[i], omega_matter)
     return dms
 

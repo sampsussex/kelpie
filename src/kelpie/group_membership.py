@@ -1,56 +1,96 @@
 import numpy as np
-from numba import njit, prange, float64, int64
+from numba import njit, prange, types
+from numba.typed import List
 from .cosmology import (
-    get_all_comoving_distance,
+    get_all_comoving_distance_parallel,
     find_all_spherical_to_cartesian,
     comoving_angles2projected_sep,
     spherical_to_cartesian,
 )
 from .group_probability import find_p_M_precomputed, precompute_group_properties
 
+int64_1d = types.int64[:]
+float64_1d = types.float64[:]
 
-@njit(parallel=True, cache=True)
-def compute_probabilities_parallel_gridded(
-    flat_indices,
-    galaxy_ra,
-    galaxy_dec,
-    galaxy_z,
-    galaxy_completeness,
-    group_ra,
-    group_dec,
-    group_z,
-    rs,
-    delta_bar,
-    sigma_sqr,
-    comoving_dist,                 # precomputed once per group, passed in
-    h,
-    omega_matter,
-    completeness_coefficient,
+
+@njit(parallel=True)
+def _score_group_chunk(
+    chunk, galaxy_tree, group_coords, group_r_ball,
+    galaxy_ra, galaxy_dec, galaxy_z, galaxy_completeness,
+    group_ra, group_dec, group_z, group_rs, group_delta_bar, group_sigma_sqr,
+    group_comoving_distance, omega_matter, completeness_coefficient,
+    cand_out, prob_out,
 ):
     """
-    Completeness-weighted membership probability for every candidate in
-    flat_indices. Parallel over candidates (probs[j] are disjoint writes).
-    Nothing group-level is recomputed inside the loop — rs, delta_bar,
-    sigma_sqr and comoving_dist are all precomputed by the caller.
-    def find_p_M_precomputed(projected_sep_comoving, z_group, z_gal,
-                         rs, delta_bar, sigma_sqr, h, omega_matter, nu=3.0):
+    Phase A of the membership update: for each group index in ``chunk`` (in
+    parallel), find candidate galaxies within the group's search radius and
+    compute their completeness-weighted membership probabilities.
+
+    None of this depends on the order groups are processed in, so it can run
+    in parallel. Results go into the preallocated typed lists ``cand_out`` /
+    ``prob_out`` (one slot per chunk entry, disjoint writes).
     """
-    n     = flat_indices.shape[0]
-    probs = np.empty(n, dtype=np.float64)
+    for k in prange(chunk.shape[0]):
+        g = chunk[k]
+        idx = galaxy_tree.query_radius(group_coords[g:g + 1], r=group_r_ball[g], return_sorted=False)[0]
+        n = idx.shape[0]
+        probs = np.empty(n, dtype=np.float64)
+        for j in range(n):
+            gi = idx[j]
+            sep = comoving_angles2projected_sep(
+                galaxy_ra[gi], galaxy_dec[gi], group_ra[g], group_dec[g], group_comoving_distance[g]
+            )
+            p_m = find_p_M_precomputed(
+                sep, group_z[g], galaxy_z[gi],
+                group_rs[g], group_delta_bar[g], group_sigma_sqr[g], omega_matter
+            )
+            probs[j] = p_m * (1.0 / galaxy_completeness[gi] ** completeness_coefficient)
+        cand_out[k] = idx
+        prob_out[k] = probs
 
-    for j in prange(n):
-        gi  = flat_indices[j]
-        sep = comoving_angles2projected_sep(
-            galaxy_ra[gi], galaxy_dec[gi], group_ra, group_dec, comoving_dist
-        )
-        p_m = find_p_M_precomputed(
-            sep, group_z, galaxy_z[gi],
-            rs, delta_bar, sigma_sqr, omega_matter
-        )
-        # Apply completeness weighting
-        probs[j] = p_m * (1.0 / galaxy_completeness[gi] ** completeness_coefficient)
 
-    return probs
+@njit
+def _assign_group_chunk(
+    chunk, cand_list, prob_list, central_galaxy_indices, group_ids, group_halo_mass,
+    group_id_to_idx, threshold_alpha,
+    updated_galaxy_group_id, updated_is_central, updated_is_satellite,
+):
+    """
+    Phase B: walk the chunk's groups in order (descending halo mass) and
+    assign members using the precomputed probabilities. This is the
+    order-dependent part, so it stays sequential; it is only comparisons.
+    """
+    for k in range(chunk.shape[0]):
+        group_idx = chunk[k]
+        central_idx = central_galaxy_indices[group_idx]
+        if updated_is_satellite[central_idx]:
+            continue
+        flat_indices = cand_list[k]
+        probs = prob_list[k]
+        for j in range(flat_indices.shape[0]):
+            neighbor_idx = flat_indices[j]
+            prob = probs[j]
+
+            if prob < 0:
+                continue
+            if updated_galaxy_group_id[neighbor_idx] == group_ids[group_idx]:
+                continue
+            if updated_is_satellite[neighbor_idx]:
+                neighbor_group_idx = group_id_to_idx[updated_galaxy_group_id[neighbor_idx]]
+                if (neighbor_group_idx >= 0
+                        and group_halo_mass[neighbor_group_idx] > group_halo_mass[group_idx]):
+                    continue
+            if updated_is_central[neighbor_idx]:
+                neighbor_group_idx = group_id_to_idx[updated_galaxy_group_id[neighbor_idx]]
+                if (neighbor_group_idx >= 0
+                        and group_halo_mass[neighbor_group_idx] >= group_halo_mass[group_idx]):
+                    continue
+
+            if prob > threshold_alpha:
+                updated_galaxy_group_id[neighbor_idx] = group_ids[group_idx]
+                updated_is_satellite[neighbor_idx] = True
+                if updated_is_central[neighbor_idx]:
+                    updated_is_central[neighbor_idx] = False
 
 
 @njit
@@ -60,10 +100,22 @@ def update_group_membership_halofinder_gridded(
     galaxy_tree, is_central, is_satellite, threshold_alpha, threshold_beta, completeness_coefficient,
     omega_matter, h, active_group_ids, use_active_groups,
     logM_grid, z_grid, rs_grid, delta_bar_grid, sigma_sqr_grid,
-    r200_factor=3.0, n_sigma=5.0,
+    r200_factor=3.0, n_sigma=5.0, max_pairs_per_chunk=4_000_000,
 ):
     """
     Update group membership for all galaxies using the halo finder algorithm.
+
+    Groups are processed in descending halo mass, in chunks. For each chunk:
+
+    * phase A (parallel over groups): KD-tree search and membership
+      probabilities for every candidate galaxy;
+    * phase B (sequential, in mass order): assign galaxies to groups.
+
+    Phase A does not depend on the order groups are processed in, so the
+    result is identical to processing groups one at a time. Chunks are sized
+    adaptively so that at most about ``max_pairs_per_chunk`` (group, candidate)
+    pairs are held at once (~16 bytes each), which bounds memory regardless of
+    catalogue size.
 
     Parameters
     ----------
@@ -80,50 +132,44 @@ def update_group_membership_halofinder_gridded(
     group_halo_mass : ndarray (n_groups,)
         Halo mass for each group (log10(M200m / (Msun/h)))
     group_n_members : ndarray (n_groups,)
-        Number of members in each group
+        Number of members in each group (unused; kept for API stability)
     galaxy_tree : KDTree
         KDTree built from galaxy positions
     is_central, is_satellite : ndarray (n_galaxies,)
         Boolean arrays indicating central/satellite status
-    threshold_alpha, threshold_beta, threshold_gamma : float
-        Parameters for halo mass-dependent probability thresholds
+    threshold_alpha, threshold_beta : float
+        Probability threshold and velocity-dispersion scaling
     completeness_coefficient : float
         Exponent for completeness weighting
-    omega_matter : float
-        Matter density parameter at z=0
-    h : float
-        Dimensionless Hubble parameter
+    omega_matter, h : float
+        Cosmology
     active_group_ids : ndarray (n_active_groups,)
         IDs of groups to process (if use_active_groups is True)
     use_active_groups : bool
         Whether to restrict processing to active groups
-    logM_grid, z_grid : ndarray
-        Grid axes for interpolation
-    rs_grid, delta_bar_grid, sigma_sqr_grid, r200_grid : ndarray (n_z, n_mass)
-        Precomputed grids for group properties
+    logM_grid, z_grid, rs_grid, delta_bar_grid, sigma_sqr_grid : ndarray
+        Precomputed lookup grids
     r200_factor : float, optional
-        Factor to multiply R200 for transverse reach (default 3.0)
+        Transverse search reach in units of R200 (default 3.0)
     n_sigma : float, optional
-        Factor to multiply sigma for line-of-sight reach (default 3.0)
+        Line-of-sight search reach in units of sigma (default 5.0)
+    max_pairs_per_chunk : int, optional
+        Memory budget, in (group, candidate) pairs held at once.
+
     Returns
     -------
-    updated_galaxy_group_id : ndarray (n_galaxies,)
-        Updated group IDs for each galaxy
-    updated_is_central : ndarray (n_galaxies,)
-        Updated boolean array indicating central status
-    updated_is_satellite : ndarray (n_galaxies,)
-        Updated boolean array indicating satellite status
+    updated_galaxy_group_id, updated_is_central, updated_is_satellite : ndarray (n_galaxies,)
     """
     n_galaxies = len(galaxy_ra)
-    n_groups   = len(group_ids)
+    n_groups = len(group_ids)
 
     updated_galaxy_group_id = galaxy_group_id.copy()
-    updated_is_central      = is_central.copy()
-    updated_is_satellite    = is_satellite.copy()
+    updated_is_central = is_central.copy()
+    updated_is_satellite = is_satellite.copy()
 
-    max_group_id    = np.max(group_ids)
+    max_group_id = np.max(group_ids)
     group_id_to_idx = np.full(max_group_id + 1, -1, dtype=np.int64)
-    for idx in range(len(group_ids)):          # range not prange — race condition
+    for idx in range(n_groups):
         group_id_to_idx[group_ids[idx]] = idx
 
     central_galaxy_indices = np.full(n_groups, -1, dtype=np.int64)
@@ -141,93 +187,71 @@ def update_group_membership_halofinder_gridded(
             gid = active_group_ids[i]
             if 0 <= gid <= max_group_id and group_id_to_idx[gid] >= 0:
                 active_group_mask[gid] = True
-        active_count = 0
-        for i in range(len(sorted_group_indices)):
-            if active_group_mask[group_ids[sorted_group_indices[i]]]:
-                active_count += 1
-        groups_to_process = np.empty(active_count, dtype=np.int64)
-        write_idx = 0
-        for i in range(len(sorted_group_indices)):
-            group_idx = sorted_group_indices[i]
-            if active_group_mask[group_ids[group_idx]]:
-                groups_to_process[write_idx] = group_idx
-                write_idx += 1
     else:
-        groups_to_process = sorted_group_indices
+        active_group_mask = np.ones(max_group_id + 1, dtype=np.bool_)
 
-    # group scalars + query-ball radii, ONCE (indexed by group_idx)
+    # Groups to process, in mass order. Groups without a central, or whose
+    # central is already a satellite, are always skipped, so drop them now
+    # rather than scoring their candidates.
+    keep = np.zeros(n_groups, dtype=np.bool_)
+    n_keep = 0
+    for i in range(n_groups):
+        group_idx = sorted_group_indices[i]
+        c = central_galaxy_indices[group_idx]
+        if active_group_mask[group_ids[group_idx]] and c >= 0 and not updated_is_satellite[c]:
+            keep[i] = True
+            n_keep += 1
+    groups_to_process = np.empty(n_keep, dtype=np.int64)
+    w = 0
+    for i in range(n_groups):
+        if keep[i]:
+            groups_to_process[w] = sorted_group_indices[i]
+            w += 1
+
     (group_rs, group_delta_bar, group_sigma_sqr,
      group_r200, group_r_ball) = precompute_group_properties(
         group_halo_mass, group_z, logM_grid, z_grid,
         rs_grid, delta_bar_grid, sigma_sqr_grid,
         h, omega_matter, r200_factor, n_sigma, threshold_beta,
     )
+    group_comoving_distance = get_all_comoving_distance_parallel(group_z, omega_matter)
+    group_coords = find_all_spherical_to_cartesian(group_ra, group_dec, group_comoving_distance)
 
-    # comoving distances + tree coords, ONCE
-    group_comoving_distance = get_all_comoving_distance(group_z, omega_matter)
-    group_coords            = find_all_spherical_to_cartesian(
-        group_ra, group_dec, group_comoving_distance
-    )
+    # Adaptive chunking: start small (the most massive groups come first and
+    # have the most candidates), then size each chunk from the pairs per group
+    # seen so far, so roughly max_pairs_per_chunk pairs are in memory at once.
+    chunk_size = 1024
+    start = 0
+    while start < n_keep:
+        stop = min(start + chunk_size, n_keep)
+        chunk = groups_to_process[start:stop]
+        n_chunk = chunk.shape[0]
 
-    n_to_process = len(groups_to_process)
+        cand_list = List.empty_list(int64_1d)
+        prob_list = List.empty_list(float64_1d)
+        for _ in range(n_chunk):
+            cand_list.append(np.empty(0, dtype=np.int64))
+            prob_list.append(np.empty(0, dtype=np.float64))
 
-    # main loop — sequential over groups (mass ordering is load-bearing)
-    for sorted_idx in range(n_to_process):
-        group_idx   = groups_to_process[sorted_idx]
-        central_idx = central_galaxy_indices[group_idx]
-
-        if central_idx < 0:
-            continue
-        if updated_is_satellite[central_idx]:
-            continue
-
-        rs_i        = group_rs[group_idx]
-        delta_bar_i = group_delta_bar[group_idx]
-        sigma_sqr_i = group_sigma_sqr[group_idx]
-        cdist_i     = group_comoving_distance[group_idx]
-        r_ball_i    = group_r_ball[group_idx]
-
-        # halo-property-based radius query (replaces fixed-k query)
-        query_point  = group_coords[group_idx].reshape(1, -1)
-        idx_result   = galaxy_tree.query_radius(query_point, r=r_ball_i, return_sorted=False)
-        flat_indices = idx_result[0]          # verify ragged shape for your numba_kdtree version
-        if len(flat_indices) == 0:
-            continue
-
-        probs = compute_probabilities_parallel_gridded(
-            flat_indices,
+        _score_group_chunk(
+            chunk, galaxy_tree, group_coords, group_r_ball,
             galaxy_ra, galaxy_dec, galaxy_z, galaxy_completeness,
-            group_ra[group_idx], group_dec[group_idx], group_z[group_idx],
-            rs_i, delta_bar_i, sigma_sqr_i,
-            cdist_i,
-            h, omega_matter, completeness_coefficient,
+            group_ra, group_dec, group_z, group_rs, group_delta_bar, group_sigma_sqr,
+            group_comoving_distance, omega_matter, completeness_coefficient,
+            cand_list, prob_list,
+        )
+        _assign_group_chunk(
+            chunk, cand_list, prob_list, central_galaxy_indices, group_ids, group_halo_mass,
+            group_id_to_idx, threshold_alpha,
+            updated_galaxy_group_id, updated_is_central, updated_is_satellite,
         )
 
-
-        for j in range(len(flat_indices)):
-            neighbor_idx = flat_indices[j]
-            prob         = probs[j]
-
-            if prob < 0:
-                continue
-            if updated_galaxy_group_id[neighbor_idx] == group_ids[group_idx]:
-                continue
-            if updated_is_satellite[neighbor_idx]:
-                neighbor_group_idx = group_id_to_idx[updated_galaxy_group_id[neighbor_idx]]
-                if (neighbor_group_idx >= 0
-                        and group_halo_mass[neighbor_group_idx] > group_halo_mass[group_idx]):
-                    continue
-            if updated_is_central[neighbor_idx]:
-                neighbor_group_idx = group_id_to_idx[updated_galaxy_group_id[neighbor_idx]]
-                if (neighbor_group_idx >= 0
-                        and group_halo_mass[neighbor_group_idx] >= group_halo_mass[group_idx]):
-                    continue
-
-            if prob > threshold_alpha:        # was: per_galaxy_threshold
-                updated_galaxy_group_id[neighbor_idx] = group_ids[group_idx]
-                updated_is_satellite[neighbor_idx]    = True
-                if updated_is_central[neighbor_idx]:
-                    updated_is_central[neighbor_idx]  = False
+        n_pairs = 0
+        for k in range(n_chunk):
+            n_pairs += cand_list[k].shape[0]
+        per_group = max(n_pairs / n_chunk, 1.0)
+        chunk_size = max(64, min(int(max_pairs_per_chunk / per_group), 1 << 20))
+        start = stop
 
     return updated_galaxy_group_id, updated_is_central, updated_is_satellite
 

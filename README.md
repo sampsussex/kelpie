@@ -80,6 +80,76 @@ The halo concentration-mass relation (colossus) needs a full cosmology. Beyond `
 Stellar masses must be given in linear units of Msun/h (not log10). If your catalogue has
 log masses, convert them first, e.g. `stellar_mass=10**cat["logmstar"]`.
 
+## Number of cores
+
+kelpie runs in parallel automatically using [numba](https://numba.pydata.org/); there is
+nothing to switch on. By default it uses every core the process is allowed to run on: all
+cores on a laptop, or the cores bound to your job on a Linux cluster.
+
+Two settings control this:
+
+- **`NUMBA_NUM_THREADS`** (environment variable) is the ceiling. numba reads it once when it
+  starts and creates that many threads, so it must be set **before** Python starts; changing
+  it inside a running session has no effect.
+- **`numba.set_num_threads(n)`** chooses how many of those threads to use, and can be changed
+  at any time, but only between 1 and the ceiling (higher values raise a `ValueError`).
+
+Limit the number of cores for a single run:
+
+```bash
+NUMBA_NUM_THREADS=4 kelpie config.yaml
+```
+
+or from Python, at any point before calling `run()`:
+
+```python
+import numba
+numba.set_num_threads(4)   # must be <= NUMBA_NUM_THREADS
+cat.run()
+```
+
+### On an HPC cluster
+
+Set `NUMBA_NUM_THREADS` to the number of cores you requested, in the job script before
+kelpie starts. Many clusters bind jobs to their cores, in which case numba already sees the
+right number, but setting it explicitly avoids using more threads than you were allocated
+(which slows the run down and can get the job flagged) on clusters that do not.
+
+Example SLURM script:
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=kelpie
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=8G
+#SBATCH --time=02:00:00
+
+export NUMBA_NUM_THREADS=$SLURM_CPUS_PER_TASK
+export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK   # numba may use OpenMP as its threading layer
+
+kelpie config.yaml
+```
+
+kelpie runs on a single node: use one task with several CPUs (`--cpus-per-task`), not
+several tasks or nodes. For other schedulers, set `NUMBA_NUM_THREADS` from the equivalent
+variable (e.g. `$NSLOTS` on SGE, `$PBS_NUM_PPN` or `$NCPUS` on PBS).
+
+### What runs in parallel
+
+The expensive steps are parallel: finding candidate members and computing their membership
+probabilities, group centres, and comoving distances. Two parts are not:
+
+- assigning galaxies to groups within each pass, which must go from the most to the least
+  massive group; it only does comparisons, so it is cheap, but it limits how well very large
+  catalogues scale;
+- building the halo concentration lookup grids (colossus), about 15 s once per catalogue and
+  cosmology, which is cached for later runs on the same `RedshiftCatalog`.
+
+Memory stays bounded for large catalogues: candidate members are processed in chunks of a
+few million pairs, and a run on 1.5 million galaxies peaks at about 1.3 GB.
+
 ## Tests
 
 ```bash

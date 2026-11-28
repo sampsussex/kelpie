@@ -32,7 +32,7 @@ from astropy.table import Column, Table
 from numba_kdtree import KDTree
 
 from .bijective_matching import s_score as _s_score
-from .cosmology import find_all_spherical_to_cartesian, get_all_comoving_distance
+from .cosmology import find_all_spherical_to_cartesian, get_all_comoving_distance_parallel
 from .group_membership import (
     apply_smf_correction,
     build_smf_correction_grid,
@@ -247,7 +247,7 @@ class Kelpie:
             self.gal_DMs = self._precomputed["comoving_distances"]
             return
         logger.info("Generating comoving distances for each galaxy...")
-        self.gal_DMs = get_all_comoving_distance(self.zobs, self.omega_matter)
+        self.gal_DMs = get_all_comoving_distance_parallel(self.zobs, self.omega_matter)
         self._precomputed["comoving_distances"] = self.gal_DMs
 
     def create_KDE_tree(self):

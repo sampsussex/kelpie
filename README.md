@@ -90,3 +90,36 @@ pytest
 The cosmology and geometry helpers are checked against astropy, and the group finder is
 tested end to end on randomly generated mock catalogues. The first run takes a minute or
 so while numba compiles.
+
+## Outputs
+
+A run produces two tables, available as `cat.galaxy_groups` and `cat.groups` and written by
+`save()` (or a config run) to the `galaxy_group_path` and `group_properties_path` parquet files.
+Every column carries its astropy unit and description, which are kept in the saved files.
+
+Units follow the input convention: masses are in Msun/h and lengths in Mpc/h (where
+H0 = 100 h km/s/Mpc, with h set by `set_cosmology` or `cosmology.h` in the config), and all
+masses are linear, not log10. Unit strings like `solMass / littleh` mean Msun/h. When reading saved files outside kelpie,
+run `astropy.units.add_enabled_units(astropy.cosmology.units)` first so astropy recognises
+`littleh`; otherwise it is kept as an unrecognised unit, but the values are unaffected.
+
+### Galaxy membership table (`galaxy_groups`, one row per galaxy)
+
+| Column | Units | Description |
+| --- | --- | --- |
+| `galaxy_id` | – | Galaxy identifier, as given in the input catalogue (or 0..N-1 if none was given). |
+| `kelpie_group_id` | – | Identifier of the kelpie group the galaxy belongs to; matches `group_id` in the group table. Isolated galaxies are groups of one. |
+
+### Group table (`groups`, one row per group)
+
+| Column | Units | Description |
+| --- | --- | --- |
+| `group_id` | – | Group identifier; matches `kelpie_group_id` in the galaxy table. |
+| `centre_galaxy_id` | – | `galaxy_id` of the galaxy chosen as the group centre: the most massive member for `bcg`, or the iterative stellar-mass-weighted centre for `iter_centre`. |
+| `centre_ra` | deg | Right ascension of the group centre (the centre galaxy's position). |
+| `centre_dec` | deg | Declination of the group centre (the centre galaxy's position). |
+| `centre_redshift` | – | Observed redshift of the centre galaxy. |
+| `halo_mass` | Msun/h | Halo mass M200m (mass within 200 times the mean matter density), from the stellar-to-halo mass relation. |
+| `halo_radius` | Mpc/h (physical) | Halo radius R200m in physical (proper) Mpc/h, derived from `halo_mass` at `centre_redshift`. |
+| `group_stellar_mass` | Msun/h | Total stellar mass of the members, corrected for galaxies below the survey's stellar mass limit at `centre_redshift`. This is the input to the stellar-to-halo mass relation. |
+| `multiplicity` | – | Number of member galaxies in the catalogue. |

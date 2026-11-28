@@ -26,7 +26,9 @@ import logging
 from pathlib import Path
 
 import numpy as np
-from astropy.table import Table
+import astropy.units as u
+from astropy.cosmology import units as cu
+from astropy.table import Column, Table
 from numba_kdtree import KDTree
 
 from .bijective_matching import s_score as _s_score
@@ -42,6 +44,35 @@ from .group_probability import build_lookup_grids, find_halo_r
 from .utils import ConfigReader
 
 logger = logging.getLogger("kelpie")
+
+# Let astropy parse the "littleh" unit used in the output tables (e.g. when
+# reading saved parquet files back in).
+u.add_enabled_units(cu)
+
+# Output tables: (name, unit, description). These drive the column units and
+# descriptions on `galaxy_groups` / `groups` and are mirrored in the README.
+GALAXY_GROUP_COLUMNS = (
+    ("galaxy_id", None, "Galaxy identifier, as given in the input catalogue (or 0..N-1 if none was given)."),
+    ("kelpie_group_id", None, "Identifier of the kelpie group the galaxy belongs to; matches group_id in the group table. Isolated galaxies are groups of one."),
+)
+GROUP_COLUMNS = (
+    ("group_id", None, "Group identifier; matches kelpie_group_id in the galaxy table."),
+    ("centre_galaxy_id", None, "galaxy_id of the galaxy chosen as the group centre (most massive member for 'bcg', iterative stellar-mass-weighted centre for 'iter_centre')."),
+    ("centre_ra", u.deg, "Right ascension of the group centre (J2000, the centre galaxy's position)."),
+    ("centre_dec", u.deg, "Declination of the group centre (J2000, the centre galaxy's position)."),
+    ("centre_redshift", u.dimensionless_unscaled, "Observed redshift of the centre galaxy."),
+    ("halo_mass", u.Msun / cu.littleh, "Halo mass M200m (200 times the mean matter density) from the stellar-to-halo mass relation, in linear units."),
+    ("halo_radius", u.Mpc / cu.littleh, "Halo radius R200m in physical (proper) Mpc/h, derived from halo_mass at centre_redshift."),
+    ("group_stellar_mass", u.Msun / cu.littleh, "Total stellar mass of the members, corrected for galaxies below the survey's stellar mass limit at centre_redshift; linear units."),
+    ("multiplicity", None, "Number of member galaxies in the catalogue."),
+)
+
+
+def _table(columns, values):
+    return Table([
+        Column(values[name], name=name, unit=unit, description=description)
+        for name, unit, description in columns
+    ])
 
 SHMR_METHODS = ("Li", "custom_constant")
 _SHMR_ALIASES = {
@@ -531,28 +562,30 @@ class RunKelpie(Kelpie):
 
     @property
     def galaxy_groups(self):
-        """Table of galaxy_id -> kelpie_group_id."""
+        """Table of galaxy_id -> kelpie_group_id, one row per galaxy (see GALAXY_GROUP_COLUMNS)."""
         self._require_run()
-        return Table({"galaxy_id": self.gal_ids, "kelpie_group_id": self.group_ids})
+        return _table(GALAXY_GROUP_COLUMNS, {"galaxy_id": self.gal_ids, "kelpie_group_id": self.group_ids})
 
     @property
     def groups(self):
-        """Table of group properties, one row per group."""
+        """
+        Table of group properties, one row per group (see GROUP_COLUMNS).
+        Every column carries its astropy unit and a description.
+        """
         self._require_run()
-        radius = find_halo_r(self.group_halo_masses, self.group_centres_z, self.omega_matter) / self.h
-        return Table(
-            {
-                "group_id": self.unique_groups,
-                "centre_galaxy_id": self.gal_ids[self.group_centre_galaxy_idx],
-                "centre_ra": self.group_centres_ra,
-                "centre_dec": self.group_centres_dec,
-                "centre_redshift": self.group_centres_z,
-                "halo_mass": self.group_halo_masses,
-                "radius": radius,
-                "stellar_mass": self.group_stellar_masses,
-                "multiplicity": self.group_sizes,
-            }
-        )
+        # physical (proper) Mpc/h
+        halo_radius = find_halo_r(self.group_halo_masses, self.group_centres_z, self.omega_matter)
+        return _table(GROUP_COLUMNS, {
+            "group_id": self.unique_groups,
+            "centre_galaxy_id": self.gal_ids[self.group_centre_galaxy_idx],
+            "centre_ra": self.group_centres_ra,
+            "centre_dec": self.group_centres_dec,
+            "centre_redshift": self.group_centres_z,
+            "halo_mass": 10.0 ** self.group_halo_masses,
+            "halo_radius": halo_radius,
+            "group_stellar_mass": self.group_stellar_masses,
+            "multiplicity": self.group_sizes,
+        })
 
     def save(self, galaxy_group_path, group_properties_path=None):
         """Write the results to parquet files."""

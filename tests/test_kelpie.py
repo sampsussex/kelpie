@@ -108,8 +108,10 @@ def test_run_recovers_mock_groups(run_catalog, mock):
     # every galaxy is in exactly one group, and multiplicities add up
     assert groups["multiplicity"].sum() == len(mock["ra"])
     assert set(members["kelpie_group_id"]) == set(groups["group_id"])
-    assert np.all(groups["radius"] > 0)
+    assert np.all(groups["halo_radius"] > 0)
     assert np.all(np.isfinite(groups["halo_mass"]))
+    # halo masses are linear, not log10
+    assert np.all(groups["halo_mass"] > 1e9)
     # most of the 30 injected groups come back with >= 3 members
     assert (groups["multiplicity"] >= 3).sum() >= 20
     assert run_catalog.s_score() > 0.2
@@ -149,7 +151,7 @@ def test_shmr_and_centre_options_run():
     cat = RedshiftCatalog(m["ra"], m["dec"], m["z"], m["stellar_mass"])
     cat.run()
     const = cat.set_shmr("custom_constant", constant_ratio=100).run().groups
-    np.testing.assert_allclose(const["halo_mass"], np.log10(const["stellar_mass"] * 100))
+    np.testing.assert_allclose(const["halo_mass"], const["group_stellar_mass"] * 100)
     cat.set_centre_definition("bcg").run()
 
 
@@ -314,3 +316,42 @@ def test_config_extra_cosmology_keys(mock):
     cat2 = RedshiftCatalog(mock["ra"], mock["dec"], mock["z"], mock["stellar_mass"])
     cat2.apply_config({"cosmology": {"h": 0.7, "omega_matter": 0.3}})   # optional keys absent
     assert (cat2.sigma8, cat2.ns, cat2.omega_baryon) == (0.8150, 0.9653, None)
+
+
+# ---- output tables ---------------------------------------------------------
+
+def test_output_columns_units_and_descriptions(run_catalog):
+    import astropy.units as u
+    from kelpie.kelpie import GALAXY_GROUP_COLUMNS, GROUP_COLUMNS
+    for table, spec in ((run_catalog.groups, GROUP_COLUMNS), (run_catalog.galaxy_groups, GALAXY_GROUP_COLUMNS)):
+        assert table.colnames == [name for name, _, _ in spec]
+        for name, unit, description in spec:
+            assert table[name].unit == unit
+            assert table[name].description == description
+    g = run_catalog.groups
+    assert g["halo_mass"].unit.is_equivalent(u.Msun / u.Unit("littleh"))
+    assert g["halo_radius"].unit.is_equivalent(u.Mpc / u.Unit("littleh"))
+    assert g["centre_ra"].unit == u.deg
+
+
+def test_halo_radius_consistent_with_halo_mass(run_catalog):
+    from kelpie.group_probability import find_halo_r
+    g = run_catalog.groups
+    r = find_halo_r(np.log10(np.asarray(g["halo_mass"])), np.asarray(g["centre_redshift"]), OMEGA_M)
+    np.testing.assert_allclose(g["halo_radius"], r)
+
+
+def test_units_survive_save(run_catalog, tmp_path):
+    members_path, groups_path = run_catalog.save(tmp_path / "m.parquet", tmp_path / "g.parquet")
+    g = Table.read(groups_path)
+    assert g["halo_mass"].unit == run_catalog.groups["halo_mass"].unit
+    assert g["halo_radius"].unit == run_catalog.groups["halo_radius"].unit
+    assert g["group_stellar_mass"].description.startswith("Total stellar mass")
+
+
+def test_readme_documents_every_output_column():
+    from pathlib import Path
+    from kelpie.kelpie import GALAXY_GROUP_COLUMNS, GROUP_COLUMNS
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    for name, _, _ in GALAXY_GROUP_COLUMNS + GROUP_COLUMNS:
+        assert f"| `{name}` |" in readme, f"{name} missing from README output tables"

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/sampsussex/kelpie/main/assets/logo.png" alt="kelpie logo" width="300">
+</p>
+
 # kelpie
 The kelpie galaxy groupfinder
 

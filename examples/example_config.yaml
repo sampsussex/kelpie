@@ -16,7 +16,7 @@ column_names:
   ra: "RAcen"
   dec: "Deccen"
   redshift: "Z"
-  stellar_mass: "stellar_mass" # must be linear stellar mass in Msun/h (not log10)
+  stellar_mass: "stellar_mass" # linear stellar mass in Msun (not log10, not h-scaled) for the same h as cosmology.h; see README "Stellar mass units" to convert
   completeness: "completeness" # local galaxy incompleteness
   group_id: #"id_fof"  # true group ids, only needed for mock comparison
 

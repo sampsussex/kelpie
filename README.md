@@ -77,8 +77,43 @@ The halo concentration-mass relation (colossus) needs a full cosmology. Beyond `
 (default 0.8150) and `ns` (default 0.9653) to `set_cosmology`, or the same keys under
 `cosmology:` in a config.
 
-Stellar masses must be given in linear units of Msun/h (not log10). If your catalogue has
-log masses, convert them first, e.g. `stellar_mass=10**cat["logmstar"]`.
+### Stellar mass units
+
+Stellar masses must be given as **linear masses in M☉**: not log10, and **not h-scaled**
+(not M☉/h or M☉/h²). They should be the masses for the **same Hubble parameter h** that you
+pass to `set_cosmology` (or `cosmology.h` in a config). kelpie does not rescale the input;
+convert your catalogue beforehand if needed. kelpie converts internally to the h = 0.7 units
+used by the Li et al. (2024) stellar-to-halo mass relation and the Driver et al. (2022)
+stellar mass function.
+
+Stellar masses come from luminosities, so for a fixed observation they scale as h⁻². With
+`h` the value you give kelpie:
+
+| Your catalogue gives | Convert with |
+| --- | --- |
+| log10(M/M☉), computed for the same h | `10**logm` |
+| M☉ computed for a different Hubble parameter `h_cat` | `m * (h_cat / h)**2` |
+| h-scaled M☉/h² (h⁻² M☉) | `m / h**2` |
+| h-scaled M☉/h (h⁻¹ M☉) | `m / h` |
+| h70-scaled M☉ h70⁻² | `m * (0.7 / h)**2` |
+
+For example, with `set_cosmology(h=0.6751, ...)`:
+
+```python
+h = 0.6751
+
+# GAMA StellarMassesLambdar: plain M☉ for H0 = 70 (h_cat = 0.7)
+stellar_mass = 10**gama["logmstar"] * (0.7 / h) ** 2     # x1.075 (+0.031 dex)
+
+# GAMA ProSpect (Bellstedt et al. 2020): plain M☉ for Planck15, H0 = 67.8 (h_cat = 0.678)
+stellar_mass = 10**prospect["logmstar"] * (0.678 / h) ** 2   # x1.009 (+0.004 dex)
+```
+
+Or set `h` to match your catalogue (e.g. `h=0.7` for StellarMassesLambdar) and pass the
+masses unchanged. Check your catalogue's documentation for the cosmology it assumed.
+
+The outputs keep these conventions: `group_stellar_mass` is in M☉ for the same h as the
+input, while `halo_mass` is in M☉/h and `halo_radius` in Mpc/h (see [Outputs](#outputs)).
 
 ## Number of cores
 
@@ -167,9 +202,10 @@ A run produces two tables, available as `cat.galaxy_groups` and `cat.groups` and
 `save()` (or a config run) to the `galaxy_group_path` and `group_properties_path` parquet files.
 Every column carries its astropy unit and description, which are kept in the saved files.
 
-Units follow the input convention: masses are in Msun/h and lengths in Mpc/h (where
-H0 = 100 h km/s/Mpc, with h set by `set_cosmology` or `cosmology.h` in the config), and all
-masses are linear, not log10. Unit strings like `solMass / littleh` mean Msun/h. When reading saved files outside kelpie,
+Units: stellar masses are in plain Msun (not h-scaled), like the input, for the h set by
+`set_cosmology` or `cosmology.h` in the config; halo masses are in Msun/h and lengths in
+Mpc/h (where H0 = 100 h km/s/Mpc). All masses are linear, not log10. Unit strings like `solMass / littleh`
+mean Msun/h. When reading saved files outside kelpie,
 run `astropy.units.add_enabled_units(astropy.cosmology.units)` first so astropy recognises
 `littleh`; otherwise it is kept as an unrecognised unit, but the values are unaffected.
 
@@ -189,7 +225,7 @@ run `astropy.units.add_enabled_units(astropy.cosmology.units)` first so astropy 
 | `centre_ra` | deg | Right ascension of the group centre (the centre galaxy's position). |
 | `centre_dec` | deg | Declination of the group centre (the centre galaxy's position). |
 | `centre_redshift` | – | Observed redshift of the centre galaxy. |
-| `halo_mass` | Msun/h | Halo mass M200m (mass within 200 times the mean matter density), from the stellar-to-halo mass relation. |
+| `halo_mass` | Msun/h | Halo mass M200m (mass within 200 times the mean matter density), from the stellar-to-halo mass relation (Li et al. 2024 by default). |
 | `halo_radius` | Mpc/h (physical) | Halo radius R200m in physical (proper) Mpc/h, derived from `halo_mass` at `centre_redshift`. |
-| `group_stellar_mass` | Msun/h | Total stellar mass of the members, corrected for galaxies below the survey's stellar mass limit at `centre_redshift`. This is the input to the stellar-to-halo mass relation. |
+| `group_stellar_mass` | Msun | Total stellar mass of the members (same h as the input stellar masses), corrected for galaxies below the survey's stellar mass limit at `centre_redshift`. This is the input to the stellar-to-halo mass relation. |
 | `multiplicity` | – | Number of member galaxies in the catalogue. |

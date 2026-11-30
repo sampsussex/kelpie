@@ -61,9 +61,9 @@ GROUP_COLUMNS = (
     ("centre_ra", u.deg, "Right ascension of the group centre (J2000, the centre galaxy's position)."),
     ("centre_dec", u.deg, "Declination of the group centre (J2000, the centre galaxy's position)."),
     ("centre_redshift", u.dimensionless_unscaled, "Observed redshift of the centre galaxy."),
-    ("halo_mass", u.Msun / cu.littleh, "Halo mass M200m (200 times the mean matter density) from the stellar-to-halo mass relation, in linear units."),
+    ("halo_mass", u.Msun / cu.littleh, "Halo mass M200m (200 times the mean matter density) in Msun/h, from the stellar-to-halo mass relation; linear units."),
     ("halo_radius", u.Mpc / cu.littleh, "Halo radius R200m in physical (proper) Mpc/h, derived from halo_mass at centre_redshift."),
-    ("group_stellar_mass", u.Msun / cu.littleh, "Total stellar mass of the members, corrected for galaxies below the survey's stellar mass limit at centre_redshift; linear units."),
+    ("group_stellar_mass", u.Msun, "Total stellar mass of the members in Msun (for the h given to set_cosmology, like the input masses), corrected for galaxies below the survey's stellar mass limit at centre_redshift; linear units."),
     ("multiplicity", None, "Number of member galaxies in the catalogue."),
 )
 
@@ -155,9 +155,9 @@ class Kelpie:
             raise ValueError("sigma8 must be positive.")
 
         if (h, omega_matter) != (self.h, self.omega_matter):
-            self._precomputed = {
-                k: v for k, v in self._precomputed.items() if k == "smf_correction"
-            }
+            # everything depends on h or omega_matter (the stellar-mass limit
+            # grid via the h-scaling of stellar masses), so drop all of it
+            self._precomputed = {}
         elif new_extra != {k: getattr(self, k) for k in new_extra}:
             self._precomputed.pop("lookup_grids", None)
 
@@ -193,7 +193,8 @@ class Kelpie:
         Choose the stellar-to-halo mass relation.
 
         method : "Li"               Li+2023 relation (default)
-                 "custom_constant"  log10(M_h) = log10(M_* x constant_ratio)
+                 "custom_constant"  M_h = constant_ratio x M_*, both in Msun
+                                    (halo mass then stored in Msun/h)
         """
         key = _SHMR_ALIASES.get(str(method).lower())
         if key is None:
@@ -262,9 +263,10 @@ class Kelpie:
     def generate_smhr_redshift_correction_factor_grid(self):
         if "smf_correction" not in self._precomputed:
             logger.info("Generating SHMR redshift correction factor grid...")
-            self._precomputed["smf_correction"] = build_smf_correction_grid(
-                self.zobs, np.log10(self.stellar_mass)
-            )
+            # The Driver+22 stellar mass function is in h = 0.7 units, so put the
+            # survey masses (Msun for self.h, scaling as h^-2) in the same units.
+            log_ms_h70 = np.log10(self.stellar_mass) + 2.0 * np.log10(self.h / 0.7)
+            self._precomputed["smf_correction"] = build_smf_correction_grid(self.zobs, log_ms_h70)
         self.shmr_correction_z_grid, self.shmr_correction_factor_grid = self._precomputed[
             "smf_correction"
         ]
@@ -318,6 +320,14 @@ class Kelpie:
             self.group_ids,
             self.centre_definition_code,
         )
+        # Keep the central/satellite flags in step with the recomputed centres:
+        # each group's centre galaxy is its central and every other member is a
+        # satellite. Without this, a group whose central was absorbed by another
+        # group keeps no flagged central and is never updated again, and with
+        # iter_centre the flagged central can differ from the reported centre.
+        self.gal_is_central = np.zeros(len(self.gal_ids), dtype=bool)
+        self.gal_is_central[self.group_centre_galaxy_idx] = True
+        self.gal_is_satellite = ~self.gal_is_central
 
     def update_group_halo_masses(self):
         """Correct group stellar masses for incompleteness, then apply the SHMR."""
@@ -329,8 +339,9 @@ class Kelpie:
         if self.shmr_method == "Li":
             self.group_halo_masses = stellar2halo_mass_li(self.group_stellar_masses, self.h)
         elif self.shmr_method == "custom_constant":
+            # M_h [Msun] = ratio * M_* [Msun]; store in Msun/h like the Li relation
             self.group_halo_masses = np.log10(
-                self.group_stellar_masses * self.mass_to_mass_ratio_constant
+                self.group_stellar_masses * self.mass_to_mass_ratio_constant * self.h
             )
         else:
             raise ValueError(f"Unsupported SHMR method '{self.shmr_method}'.")
@@ -619,8 +630,11 @@ class RedshiftCatalog(RunKelpie):
     redshift : array-like
         Observed redshifts.
     stellar_mass : array-like
-        Stellar masses in linear units of Msun/h (not log10). Convert log
-        masses first with ``10**log_stellar_mass``.
+        Stellar masses in linear units of Msun (not log10), computed with
+        the same Hubble parameter h as given to :meth:`set_cosmology`.
+        Rescale catalogue masses that assume a different h beforehand
+        (stellar masses scale as h^-2), and convert log masses with
+        ``10**log_stellar_mass``.
     completeness : array-like, optional
         Local spectroscopic completeness per galaxy (defaults to 1).
     galaxy_ids : array-like, optional
@@ -663,11 +677,11 @@ class RedshiftCatalog(RunKelpie):
         if n == 0:
             raise ValueError("Catalogue is empty.")
         if np.any(self.stellar_mass <= 0) or not np.all(np.isfinite(self.stellar_mass)):
-            raise ValueError("stellar_mass must be finite and positive, in linear units of Msun/h.")
+            raise ValueError("stellar_mass must be finite and positive, in linear units of Msun.")
         if self.stellar_mass.max() < 100.0:
             raise ValueError(
-                "stellar_mass looks like log10 values (all below 100 Msun/h). kelpie expects "
-                "linear stellar masses in Msun/h: pass 10**log_stellar_mass instead."
+                "stellar_mass looks like log10 values (all below 100 Msun). kelpie expects "
+                "linear stellar masses in Msun: pass 10**log_stellar_mass instead."
             )
         if np.any(self.completeness <= 0):
             raise ValueError("completeness must be > 0.")
@@ -694,7 +708,7 @@ class RedshiftCatalog(RunKelpie):
         pandas DataFrame). ``column_names`` maps kelpie fields to columns:
         ra, dec, redshift, stellar_mass (required); galaxy_id, completeness,
         group_id (optional, may be None). The stellar_mass column must be in
-        linear units of Msun/h.
+        linear units of Msun, for the h given to set_cosmology.
         """
         def col(key, required=True):
             name = column_names.get(key)

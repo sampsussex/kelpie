@@ -15,7 +15,7 @@ def make_mock(n_groups=30, n_field=800, seed=42):
     """
     Random mock catalogue: compact, well-separated groups plus uniform field galaxies.
 
-    Returns a dict of arrays: ra, dec, z, stellar_mass (linear Msun/h),
+    Returns a dict of arrays: ra, dec, z, stellar_mass (linear Msun),
     completeness and true group_id (field galaxies get unique ids).
     """
     rng = np.random.default_rng(seed)

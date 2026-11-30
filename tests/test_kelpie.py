@@ -141,7 +141,7 @@ def test_precomputations_cached_and_invalidated():
     assert cat._precomputed["kde_tree"] is tree             # reused
     cat.set_cosmology(0.7, 0.3)
     assert "kde_tree" not in cat._precomputed               # invalidated
-    assert "smf_correction" in cat._precomputed             # cosmology-independent, kept
+    assert "smf_correction" not in cat._precomputed         # depends on h via stellar-mass units
     cat.run()
     assert cat._precomputed["kde_tree"] is not tree
 
@@ -151,7 +151,8 @@ def test_shmr_and_centre_options_run():
     cat = RedshiftCatalog(m["ra"], m["dec"], m["z"], m["stellar_mass"])
     cat.run()
     const = cat.set_shmr("custom_constant", constant_ratio=100).run().groups
-    np.testing.assert_allclose(const["halo_mass"], const["group_stellar_mass"] * 100)
+    # ratio applies to masses in Msun; halo mass is reported in Msun/h
+    np.testing.assert_allclose(const["halo_mass"], const["group_stellar_mass"] * 100 * cat.h)
     cat.set_centre_definition("bcg").run()
 
 
@@ -331,6 +332,7 @@ def test_output_columns_units_and_descriptions(run_catalog):
     g = run_catalog.groups
     assert g["halo_mass"].unit.is_equivalent(u.Msun / u.Unit("littleh"))
     assert g["halo_radius"].unit.is_equivalent(u.Mpc / u.Unit("littleh"))
+    assert g["group_stellar_mass"].unit == u.Msun
     assert g["centre_ra"].unit == u.deg
 
 
@@ -355,3 +357,14 @@ def test_readme_documents_every_output_column():
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
     for name, _, _ in GALAXY_GROUP_COLUMNS + GROUP_COLUMNS:
         assert f"| `{name}` |" in readme, f"{name} missing from README output tables"
+
+
+def test_central_flags_match_group_centres(run_catalog):
+    """Every group has exactly one central, it is the reported centre galaxy, and everyone else is a satellite."""
+    cat = run_catalog
+    np.testing.assert_array_equal(cat.gal_is_satellite, ~cat.gal_is_central)
+    centrals = np.where(cat.gal_is_central)[0]
+    assert len(centrals) == len(cat.unique_groups)
+    np.testing.assert_array_equal(np.sort(centrals), np.sort(cat.group_centre_galaxy_idx))
+    # each central belongs to the group it is the centre of
+    np.testing.assert_array_equal(cat.group_ids[cat.group_centre_galaxy_idx], cat.unique_groups)

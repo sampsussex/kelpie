@@ -257,22 +257,33 @@ def update_group_membership_halofinder_gridded(
 
 
 @njit
-def stellar2halo_mass_li(group_stellar_mass, h, A = 2.72, alpha=1.04):
-    """Li+2023 relation between stellar mass and halo mass.
-    Parameters:
-    group_stellar_mass : array
-        Stellar mass of the group in units of h^-1 Msun.
-    A : float
-        Normalization constant.
-    alpha : float
-        Power-law slope.
-    Returns:
-    halo_masses : array
-        Estimated halo masses in units of log10(Msun/h).
+def stellar2halo_mass_li(group_stellar_mass, h, A=2.72, alpha=1.04):
     """
-    log_stellar_mass = np.log10(group_stellar_mass)
-    rescaled_norm = 14.15 + np.log10(h) - np.log10(0.7) # I think this is the right way round...
-    return rescaled_norm + (log_stellar_mass - 11.8 - np.log10(A)) / alpha
+    Halo mass from group stellar mass, inverting the Li et al. (2024,
+    arXiv:2411.03152, eq. 22) stellar-to-halo mass relation for M200m:
+
+        log M*_grp [h70^-2 Msun] = 11.8 + log A + alpha * log(M_h / 10^14.15 h70^-1 Msun)
+
+    with h70 = h / 0.7. Defaults are the paper's best fit (A = 2.72,
+    alpha = 1.04; the medians are 2.36 and 1.02).
+
+    Parameters
+    ----------
+    group_stellar_mass : array
+        Group stellar mass in Msun, for Hubble parameter ``h`` (linear).
+    h : float
+        Dimensionless Hubble parameter the stellar masses were computed with.
+
+    Returns
+    -------
+    array
+        log10 halo mass M200m in Msun/h.
+    """
+    # stellar mass in Msun (scales as h^-2) -> h70^-2 Msun units used by the paper
+    log_ms_h70 = np.log10(group_stellar_mass) + 2.0 * np.log10(h / 0.7)
+    log_mh_h70 = 14.15 + (log_ms_h70 - 11.8 - np.log10(A)) / alpha
+    # halo mass in h70^-1 Msun -> Msun/h: M[Msun/h] = M[h70^-1 Msun] * 0.7, independent of h
+    return log_mh_h70 + np.log10(0.7)
 
 
 @njit
@@ -499,7 +510,8 @@ def build_smf_correction_grid(
     Parameters
     ----------
     survey_zs, survey_stellar_masses : array-like
-        Redshifts and log10(M/M_sun) for all galaxies in the survey.
+        Redshifts and log10(M/M_sun) for all galaxies in the survey, in the
+        h = 0.7 units of the Driver+22 stellar mass function (h70^-2 Msun).
         Used only to derive the empirical mass-completeness limit grid.
     phi_star1, phi_star2, log_M_star, alpha1, alpha2 : float
         Double-Schechter parameters (Driver+22 z=0 defaults).

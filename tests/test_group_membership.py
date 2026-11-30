@@ -55,12 +55,26 @@ def test_iterative_centre_small_groups():
     assert gm.calculate_iterative_centre_idx(np.array([1.0]), np.array([1.0]), np.array([1.0])) == 0
 
 
-def test_li_shmr_values():
-    # At log M* = 11.8 + log10(A) with h = 0.7 the relation returns its normalisation.
+def test_li_shmr_matches_paper_at_h70():
+    # Li+24 eq. 22: at log M* = 11.8 + log A [h70^-2 Msun] the halo mass is the pivot,
+    # 10^14.15 h70^-1 Msun. With h = 0.7 that is 10^14.15 Msun = 10^(14.15 + log 0.7) Msun/h.
     sm = np.array([10 ** (11.8 + np.log10(2.72))])
-    assert gm.stellar2halo_mass_li(sm, 0.7)[0] == pytest.approx(14.15)
+    assert gm.stellar2halo_mass_li(sm, 0.7)[0] == pytest.approx(14.15 + np.log10(0.7))
     masses = 10 ** np.linspace(9, 12, 10)
     assert np.all(np.diff(gm.stellar2halo_mass_li(masses, H)) > 0)
+
+
+@pytest.mark.parametrize("h", [0.6, 0.6751, 0.75])
+def test_li_shmr_h_scaling(h):
+    """Work through the paper's units by hand for an arbitrary h."""
+    A, alpha = 2.72, 1.04
+    h70 = h / 0.7
+    m_star = np.array([3e10, 2e11, 1e12])                    # Msun, for this h
+    v_star = m_star * h70**2                                   # value in h70^-2 Msun
+    v_halo = 10**14.15 * (v_star / (10**11.8 * A)) ** (1 / alpha)  # value in h70^-1 Msun
+    m_halo_msun = v_halo / h70                                 # physical Msun
+    expected = np.log10(m_halo_msun * h)                       # Msun/h
+    np.testing.assert_allclose(gm.stellar2halo_mass_li(m_star, h), expected, rtol=1e-12)
 
 
 def test_smf_completeness_limit_grid():

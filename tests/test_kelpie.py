@@ -217,7 +217,7 @@ def test_example_config_parses():
     reader = ConfigReader(_example_config())
     reader.load_config()
     assert reader.get_cosmology()["h"] == pytest.approx(0.6751)
-    assert reader.get_threshold_model_params()["alpha_threshold"] == 6.0
+    assert reader.get_threshold_model_params()["alpha_threshold"] == 6.3
     assert reader.get_shmr_params()["method"] == "Li"
 
 

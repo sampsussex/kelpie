@@ -30,8 +30,8 @@ finder_options:
   centre_definition: "iter_centre" # bcg, iter_centre
 
 threshold_model_params:
-  alpha_threshold: 6.0
-  beta_threshold: 2.3
+  alpha_threshold: 6.3
+  beta_threshold: 2.0
   completeness_coefficient: 0.33
 
 shmr_params:

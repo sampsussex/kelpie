@@ -1,3 +1,4 @@
 graft tests
 graft examples
 global-exclude *.py[cod] __pycache__ .DS_Store
+prune data

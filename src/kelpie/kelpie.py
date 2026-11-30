@@ -9,7 +9,7 @@ Two ways to run it:
 
        cat = RedshiftCatalog(ra, dec, redshift, stellar_mass, completeness=comp)
        cat.set_cosmology(h=0.6751, omega_matter=0.3121)
-       cat.set_free_parameters(alpha=6.0, beta=2.3, completeness_coefficient=0.33)
+       cat.set_free_parameters(alpha=6.3, beta=2.0, completeness_coefficient=0.33)
        cat.run()
        cat.galaxy_groups   # astropy Table: galaxy_id, kelpie_group_id
        cat.groups          # astropy Table: one row per group
@@ -114,8 +114,8 @@ class Kelpie:
         self.ns = 0.9653
         self.max_iterations = 10
         self.set_centre_definition("iter_centre")
-        self.alpha_threshold = 6.0
-        self.beta_threshold = 2.3
+        self.alpha_threshold = 6.3
+        self.beta_threshold = 2.0
         self.completeness_coefficient = 0.33
         self.shmr_method = "Li"
         self.mass_to_mass_ratio_constant = None
@@ -452,7 +452,7 @@ class Kelpie:
         mock_ids : array-like, optional
             True group ids; if omitted, the ones already set are used.
         initial_guess : (alpha, beta), optional
-            Starting point; defaults to the current parameters (6.0, 2.3 unless changed).
+            Starting point; defaults to the current parameters (6.3, 2.0 unless changed).
         bounds : ((lo, hi), (lo, hi))
             Allowed range for alpha and beta; default alpha 1.0-10.0, beta 0.1-10.0.
         initial_step : float

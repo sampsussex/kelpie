@@ -43,7 +43,7 @@ cat = RedshiftCatalog(ra, dec, redshift, stellar_mass, completeness=completeness
 #                                              "redshift": "Z", "stellar_mass": "stellar_mass"})
 
 cat.set_cosmology(h=0.6751, omega_matter=0.3121)  # optional: omega_baryon=, sigma8=, ns=
-cat.set_free_parameters(alpha=6.0, beta=2.3, completeness_coefficient=0.33)
+cat.set_free_parameters(alpha=6.3, beta=2.0, completeness_coefficient=0.33)
 cat.set_shmr("Li")                       # or set_shmr("custom_constant", constant_ratio=100)
 cat.set_centre_definition("iter_centre") # or "bcg"
 cat.run()
@@ -61,7 +61,7 @@ is cheap.
 
 `optimise_on_mock` tunes `alpha` and `beta` with scipy's Nelder-Mead to maximise the
 S-score. `alpha` is kept in 1.0-10.0 and `beta` in 0.1-10.0, both rounded to 2
-significant figures, starting from the current values (6.0, 2.3 by default);
+significant figures, starting from the current values (6.3, 2.0 by default);
 `completeness_coefficient` is held fixed.
 
 ```python

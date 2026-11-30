@@ -1,7 +1,7 @@
 run_options:
   run_group_finder: True
   run_mock_comparison: False
-  optimise_on_mock: False  # Nelder-Mead over alpha/beta (1-10, 2 s.f.); starts from threshold_model_params
+  optimise_on_mock: False  # Nelder-Mead over alpha (1-10) and beta (0.1-10), 2 s.f.; starts from threshold_model_params
 
 cosmology:
   h: 0.6751

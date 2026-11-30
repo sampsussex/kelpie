@@ -81,7 +81,7 @@ _SHMR_ALIASES = {
     "constant": "custom_constant",
 }
 CENTRE_DEFINITIONS = ("bcg", "iter_centre")
-PARAMETER_BOUNDS = ((1.0, 10.0), (1.0, 10.0))  # (alpha, beta) search range for optimise_on_mock
+PARAMETER_BOUNDS = ((1.0, 10.0), (0.1, 10.0))  # (alpha, beta) search range for optimise_on_mock
 
 
 def _round_sf(x, sig=2):
@@ -454,7 +454,7 @@ class Kelpie:
         initial_guess : (alpha, beta), optional
             Starting point; defaults to the current parameters (6.0, 2.3 unless changed).
         bounds : ((lo, hi), (lo, hi))
-            Allowed range for alpha and beta, default 1.0-10.0 for both.
+            Allowed range for alpha and beta; default alpha 1.0-10.0, beta 0.1-10.0.
         initial_step : float
             Size of the starting simplex along each parameter.
         max_evaluations : int

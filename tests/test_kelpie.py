@@ -174,7 +174,7 @@ def test_optimise_on_mock_improves_score():
     assert best["s_score"] >= start
     assert best["n_runs"] <= 40
     for a, b, _ in best["history"]:
-        assert 1.0 <= a <= 10.0 and 1.0 <= b <= 10.0
+        assert 1.0 <= a <= 10.0 and 0.1 <= b <= 10.0
         assert a == _round_sf(a) and b == _round_sf(b)
     # catalogue left at the best parameters
     assert (cat.alpha_threshold, cat.beta_threshold) == (best["alpha"], best["beta"])

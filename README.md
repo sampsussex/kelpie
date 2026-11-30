@@ -60,8 +60,9 @@ is cheap.
 ### Optimising on a mock
 
 `optimise_on_mock` tunes `alpha` and `beta` with scipy's Nelder-Mead to maximise the
-S-score. Both are kept in 1.0-10.0 and rounded to 2 significant figures, starting from
-the current values (6.0, 2.3 by default); `completeness_coefficient` is held fixed.
+S-score. `alpha` is kept in 1.0-10.0 and `beta` in 0.1-10.0, both rounded to 2
+significant figures, starting from the current values (6.0, 2.3 by default);
+`completeness_coefficient` is held fixed.
 
 ```python
 mock = RedshiftCatalog(ra, dec, z, sm, mock_group_ids=true_ids)

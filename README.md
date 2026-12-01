@@ -201,6 +201,12 @@ The cosmology and geometry helpers are checked against astropy, and the group fi
 tested end to end on randomly generated mock catalogues. The first run takes a minute or
 so while numba compiles.
 
+## GAMA group catalogue
+
+A group catalogue for the GAMA survey galaxies, made with kelpie, is in
+[`data/GAMA`](data/GAMA) (two parquet files, under 10 MB in total). It is available from the
+GitHub repository only; it is not included in the pip package.
+
 ## Outputs
 
 A run produces two tables, available as `cat.galaxy_groups` and `cat.groups` and written by
